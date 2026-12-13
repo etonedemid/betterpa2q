@@ -23,7 +23,7 @@ trap '' HUP PIPE
 BLK=${PA2Q_BLOCK_DIR:-/dev/block/by-name}
 DATA=${PA2Q_DATA:-/data/adb/pa2q-manager}
 MNT=${PA2Q_ROOTFS:-/mnt/pmosroot}
-ROOT_OFFSET=511705088	# rootfs inside pmOS_root, see README "Device facts"
+ROOT_OFFSET=511705088	# rootfs inside pmOS_root, see docs/kernel-and-boot.md, "Device facts"
 SLOTS="boot vendor_boot dtbo"
 OURS=""
 LOOP=""

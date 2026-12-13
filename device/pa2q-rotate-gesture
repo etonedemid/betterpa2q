@@ -2,7 +2,7 @@
 # Four-finger double tap on the touchscreen flips the screen between landscape
 # and reverse landscape (from portrait it goes to landscape first).
 #
-# The accelerometer is not available yet (see README "Sensors"), so this is the
+# The accelerometer is not available yet (see docs/hardware.md, "Sensors"), so this is the
 # manual rotation. Runs in the Plasma session (autostart): reads raw multitouch
 # events from sec_touchscreen alongside kwin (no grab, apps still see the
 # touches) and rotates with kscreen-doctor. Needs the user in the "input" group.
