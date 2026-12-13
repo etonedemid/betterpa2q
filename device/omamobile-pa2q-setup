@@ -1,7 +1,7 @@
 #!/bin/bash
 # omamobile-pa2q-setup: put omamobile's phone desktop (Omarchy 4.5 + Hyprland +
 # omamobile-shell) on the Galaxy S25+'s downstream Arch, after its packages are
-# installed (see the 2026-12-12 notes in this repository's README). Run as root:
+# installed (see docs/desktop.md in this repository). Run as root:
 #
 #   omamobile-pa2q-setup USER
 #
