@@ -23,8 +23,27 @@ OUT=$R/tmp/pa2q-speaker.fifo
 [ -p $IN ] || { rm -f $IN; mkfifo $IN; }
 chown root:audio $IN
 chmod 0660 $IN
+# Same for the microphone source's FIFO (50-pa2q-mic.conf).
+MIC=/run/pa2q-mic.fifo
+[ -p $MIC ] || { rm -f $MIC; mkfifo $MIC; }
+chown root:audio $MIC
+chmod 0660 $MIC
 
 until grep -q "]:" /proc/asound/cards 2>/dev/null && mountpoint -q $R/vendor; do sleep 2; done
+
+# Microphone. The card registers without the DT's DMIC routes (Digital MicN ->
+# TX/VA DMICN, VA MIC BIAS -> Digital MicN), so no capture path ever powers;
+# pa2q_dmic_routes.ko adds them (kernel/pa2q-dmic-routes). Then route the
+# handset mic (DMIC1) through DEC0 to TX_AIF1, as mixer_paths' handset-mic
+# does. pa2q-mic-shim.so records it inside agmplay below.
+grep -q '^pa2q_dmic_routes ' /proc/modules ||
+	insmod /usr/local/lib/pa2q/pa2q_dmic_routes.ko ||
+	echo "pa2q_dmic_routes.ko did not load: no microphone" >&2
+amixer -q -c0 cset name='TX DMIC MUX0' DMIC1
+amixer -q -c0 cset name='TX_AIF1_CAP Mixer DEC0' on
+amixer -q -c0 cset name='TX_DEC0 Volume' 84
+[ -e $R/tmp/pa2q-mic.fifo ] || mkfifo $R/tmp/pa2q-mic.fifo
+findmnt -n $R/tmp/pa2q-mic.fifo >/dev/null || mount --bind $MIC $R/tmp/pa2q-mic.fifo
 
 # The vendor backend_conf.xml runs the speaker backend at 16 bit, but the
 # TAS25xx tuning blob only sets up the amps' TDM receiver for 24 bit: at 16
@@ -96,14 +115,23 @@ DP=/sys/class/drm/card0-DP-1/status
 while :; do
 	relay &
 	rp=$!
+	# pa2q-mic-shim records the mic from inside this agmplay (a second
+	# process with its own AGM stack captures nothing): see pa2q-mic-shim.c.
+	# The preloads go in through the chroot's sh: its toybox env segfaults
+	# here before it ever runs agmplay (the docked branch used env too).
 	if [ "$(cat $DP)" = connected ]; then
-		run="/system/bin/env LD_PRELOAD=/pa2q-dp-shim.so /vendor/bin/agmplay"
+		pre=/pa2q-dp-shim.so:/pa2q-mic-shim.so
 		be="-i DISPLAY_PORT-RX-0 -dkv 0xA2000006"
 	else
-		run=/vendor/bin/agmplay be="-i TDM-LPAIF-RX-PRIMARY -dkv 0xA2000001"
+		pre=/pa2q-mic-shim.so
+		be="-i TDM-LPAIF-RX-PRIMARY -dkv 0xA2000001"
 	fi
-	chroot $R $run /tmp/pa2q-speaker.fifo -D 100 -d 100 $be -dppkv 0xAC000002 \
+	chroot $R /system/bin/sh -c 'export LD_PRELOAD=$0; exec /vendor/bin/agmplay "$@"' \
+		$pre /tmp/pa2q-speaker.fifo -D 100 -d 100 $be -dppkv 0xAC000002 \
 		-skv 0xA100000E -ikv 1 >/dev/null 2>&1
+	# agmplay is gone (EOF, a dock change, or a crash before it opened $OUT,
+	# where the relay would block in open() forever): restart both.
+	kill $rp 2>/dev/null
 	wait $rp   # not the dock watcher
 	sleep 1
 done

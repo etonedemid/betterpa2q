@@ -1,0 +1,1 @@
+obj-m := pa2q_dmic_routes.o

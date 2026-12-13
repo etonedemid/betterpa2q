@@ -1,0 +1,257 @@
+#!/bin/bash
+# omamobile-pa2q-setup: put omamobile's phone desktop (Omarchy 4.5 + Hyprland +
+# omamobile-shell) on the Galaxy S25+'s downstream Arch, after its packages are
+# installed (see the 2026-12-12 notes in this repository's README). Run as root:
+#
+#   omamobile-pa2q-setup USER
+#
+# Modelled on omamobile's tools/r8q-install (Galaxy S20 FE, an existing Arch
+# install): no Omarchy system leaves, only the session, the user setup and the
+# per-device display config. Every file it replaces goes to $BK first.
+#
+# Device specifics:
+#  - Display: downstream SDE msm_drm, connector DSI-1. The panel offers
+#    1080x2340 (FHD+) as well as 1440x3120; we run FHD+ at 120 Hz, scale 2.25
+#    (omamobile's logical size for 1080-wide phones).
+#  - GPU: zink on turnip's KGSL build through kmsro, exactly as KWin had it
+#    (~/.config/plasma-workspace/env/pa2q-gpu.sh): the same variables go to
+#    uwsm's environment so Hyprland starts with them.
+#  - Boot: the kernel draws Omarchy's logo (see below), then SDDM autologins
+#    straight into Omarchy's session (no greeter).
+set -euo pipefail
+U=${1:?usage: omamobile-pa2q-setup USER}
+[[ $(id -u) == 0 ]] || { echo "run as root" >&2; exit 1; }
+H=$(getent passwd "$U" | cut -d: -f6)
+uid=$(id -u "$U")
+BK=/var/backups/pa2q-omamobile-setup
+mkdir -p "$BK"
+keep() { [[ -e $1 ]] && { mkdir -p "$BK$(dirname "$1")"; mv -n "$1" "$BK$1"; echo "  moved $1 to $BK"; } || true; }
+
+echo "== system"
+# Boot logo: the kernel draws it. splashcon (kernel/splashcon-logo) puts the
+# Omarchy logo on Omarchy's background into the bootloader's splash buffer
+# about 1 s into boot, and msm_drm keeps scanning that buffer out until
+# Hyprland's first frame, so nothing else may draw in between: Plymouth's boot
+# splash stays off (it would only get the display at ~22 s, at its own mode and
+# scale) and so does pa2q-bootlog.
+#
+# Plymouth still shows the same logo on reboot and power-off. The boot image's
+# command line has nosplash and console=null (not a VT), so plymouthd gets a
+# faked "splash" command line, --graphical-boot and scale 1 (the logo is
+# 800 px, as the kernel draws it). The pmOS ramdisk's init_2nd.sh (vendor_boot)
+# renames /usr/bin/plymouthd to plymouthd.disabled on every boot, a guard from
+# when Plymouth held the panel with no way in, so plymouthd runs from a copy
+# the ramdisk leaves alone, refreshed on every plymouth upgrade.
+# plymouthd would also switch the panel to its preferred 1440x3120 while the
+# desktop runs 1080x2340, and the splash came out in the top-left corner, so
+# a preload (pa2q-plymouth-mode-shim.c) makes it keep 1080x2340.
+pd=/usr/local/lib/pa2q/plymouthd
+pshim=/usr/local/lib/pa2q/pa2q-plymouth-mode-shim.so
+gcc -O2 -shared -fPIC $(pkg-config --cflags --libs libdrm) -o "$pshim" \
+	"$(dirname "$0")/pa2q-plymouth-mode-shim.c" -ldl ||
+	echo "pa2q-plymouth-mode-shim not built: shutdown splash will switch modes"
+src=/usr/bin/plymouthd; [[ -x $src ]] || src=/usr/bin/plymouthd.disabled
+[[ -x $src ]] || { pacman -S --noconfirm plymouth; src=/usr/bin/plymouthd; }
+install -Dm755 "$src" "$pd"
+mkdir -p /etc/pacman.d/hooks
+cat > /etc/pacman.d/hooks/90-pa2q-plymouthd.hook <<'HOOK'
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = plymouth
+
+[Action]
+Description = pa2q: copying plymouthd where the boot ramdisk leaves it alone
+When = PostTransaction
+Exec = /usr/bin/install -Dm755 /usr/bin/plymouthd /usr/local/lib/pa2q/plymouthd
+HOOK
+systemctl unmask --quiet plymouth-read-write.service plymouth-quit.service plymouth-quit-wait.service
+systemctl mask --quiet plymouth-start.service
+rm -rf /etc/systemd/system/plymouth-start.service.d /etc/systemd/system/plymouth-quit.service.d
+systemctl disable --quiet pa2q-bootlog.service 2>/dev/null || true
+pfake='--graphical-boot "--kernel-command-line=quiet splash plymouth.force-scale=1"'
+dropin() {
+	mkdir -p "/etc/systemd/system/$1.d"
+	printf '# pa2q: see the Plymouth notes in omamobile-pa2q-setup\n[Service]\nEnvironment=LD_PRELOAD=%s\nExecStart=\nExecStart=%s\n' "$pshim" "$2" > "/etc/systemd/system/$1.d/90-pa2q.conf"
+}
+dropin plymouth-reboot.service "$pd --mode=reboot --attach-to-session $pfake"
+for u in poweroff halt kexec; do
+	dropin "plymouth-$u.service" "$pd --mode=shutdown --attach-to-session $pfake"
+done
+grep -q '^DeviceTimeout=' /etc/plymouth/plymouthd.conf ||
+	sed -i '/^\[Daemon\]/a DeviceTimeout=30\nShowDelay=0' /etc/plymouth/plymouthd.conf
+plymouth-set-default-theme omarchy
+systemctl daemon-reload
+keep /etc/sddm.conf.d/00-pa2q-wayland.conf      # KWin greeter; KWin is gone
+keep /etc/sddm.conf.d/10-autologin.conf         # pa2q.desktop (Plasma / gaming mode)
+keep /etc/xdg/autostart/pa2q-plasmashell-watchdog.desktop
+keep "$H/.config/autostart/pa2q-rotate-gesture.desktop"   # KWin rotation
+mkdir -p /etc/sddm.conf.d /var/lib/sddm
+printf '[Autologin]\nUser=%s\nSession=omarchy.desktop\nRelogin=true\n' "$U" > /etc/sddm.conf.d/autologin.conf
+printf '[Last]\nSession=omarchy.desktop\nUser=%s\n' "$U" > /var/lib/sddm/state.conf
+chown -R sddm:sddm /var/lib/sddm
+systemctl enable --quiet sddm.service
+systemctl set-default graphical.target >/dev/null
+
+echo "== user files"
+# Omarchy's shipped configs, for a user made before Omarchy: /etc/skel never
+# reached this home. Nothing that exists is overwritten.
+runuser -u "$U" -- cp -rn /etc/skel/.config/. "$H/.config/"
+gpu='export VK_DRIVER_FILES=/etc/vulkan/icd.d/freedreno_kgsl_icd.json
+export VK_ICD_FILENAMES=$VK_DRIVER_FILES
+export MESA_LOADER_DRIVER_OVERRIDE=kmsro
+export TU_DEBUG=nocb
+export QSG_NO_DEPTH_BUFFER=1
+export TU_KGSL_DRM_RENDER=/dev/dri/renderD128 TU_KGSL_DRM_PRIMARY=/dev/dri/card0'
+runuser -u "$U" -- mkdir -p "$H/.config/uwsm/env.d"
+for f in "$H/.config/uwsm/env" "$H/.config/uwsm/env.d/50-pa2q-gpu"; do
+	[[ -f $f ]] && ! grep -q 'pa2q GPU' "$f" && cp -n "$f" "$BK/$(basename "$f").pre"
+	if ! grep -q 'pa2q GPU' "$f" 2>/dev/null; then
+		printf '# pa2q GPU: zink on KGSL turnip via kmsro (see omamobile-pa2q-setup)\n%s\n' "$gpu" >> "$f"
+	fi
+	chown "$U:$U" "$f"
+done
+
+echo "== Omarchy and omamobile user setup"
+systemctl start "user@$uid.service" || true
+as_user() {
+	runuser -u "$U" -- env -i HOME="$H" USER="$U" LOGNAME="$U" SHELL=/bin/bash \
+		PATH=/usr/share/omarchy/bin:/usr/local/bin:/usr/bin LANG=en_US.UTF-8 \
+		XDG_RUNTIME_DIR="/run/user/$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+		OMARCHY_PATH=/usr/share/omarchy OMARCHY_INSTALL=/usr/share/omarchy/install \
+		OMARCHY_SETUP_CONTEXT=provision-owner OMARCHY_LOG_TO_STDOUT=1 "$@"
+}
+as_user omarchy-provision-user --force --first-install || echo "  omarchy-provision-user failed (rerun it as $U)"
+# Its last step marks every shipped migration as already applied (a fresh 4.5
+# setup has their effects). When it stops early (it did here, on a missing
+# mise) that step never runs and the shell then reports ~200 pending
+# migrations, all upgrades for older installs. Mark them as it would have.
+as_user bash -c 'd=~/.local/state/omarchy/migrations; mkdir -p "$d"
+	for m in /usr/share/omarchy/migrations/*.sh; do touch "$d/$(basename "$m")"; done
+	omarchy-done mark finalize-user'
+as_user omamobile-setup-user || echo "  omamobile-setup-user failed (rerun it as $U)"
+# Keyboard: a number row on the US and Russian layouts (the user's two), and
+# squeekboard 1.4x taller in portrait (210 -> 294 px) so the six rows aren't
+# shorter than omamobile's five were.
+install -Dm755 "$(dirname "$0")/squeekboard-numrow" /usr/local/bin/squeekboard-numrow 2>/dev/null || true
+as_user squeekboard-numrow us.yaml ru.yaml || echo "  squeekboard-numrow failed"
+as_user gsettings set sm.puri.Squeekboard scale-in-vertical-screen-orientation 1.4 || true
+
+echo "== chat apps"
+# Telegram from ALARM. telegram-desktop 7.4.1-2 was built against libjxl 0.12
+# and the repo has moved to 0.13, so Telegram won't start ("libjxl.so.0.12:
+# cannot open shared object file"). The 0.12 libraries from pacman's cache
+# (a signed ALARM package) go in a directory of their own on the linker path;
+# nothing else sees them while every other package uses 0.13's sonames.
+pacman -S --needed --noconfirm telegram-desktop || echo "  telegram-desktop not installed"
+if [[ -x /usr/bin/Telegram ]] && ldd /usr/bin/Telegram | grep -q 'libjxl.so.0.12 => not found'; then
+  jxl=$(ls /var/cache/pacman/pkg/libjxl-0.12.*-aarch64.pkg.tar.* 2>/dev/null | grep -v '\.sig$' | tail -1)
+  if [[ -n $jxl ]] && pacman-key --verify "$jxl.sig" "$jxl" >/dev/null 2>&1; then
+    t=$(mktemp -d); bsdtar -xf "$jxl" -C "$t" 'usr/lib/libjxl*.so.0.12*'
+    install -d /usr/local/lib/pa2q-compat; cp -a "$t"/usr/lib/libjxl*.so.0.12* /usr/local/lib/pa2q-compat/; rm -rf "$t"
+    printf '# pa2q: libjxl 0.12 for telegram-desktop built before libjxl 0.13\n/usr/local/lib/pa2q-compat\n' \
+      > /etc/ld.so.conf.d/pa2q-compat.conf
+    ldconfig
+  else
+    echo "  Telegram needs libjxl 0.12 and no signed package of it is in pacman's cache"
+  fi
+fi
+# Discord: Dissent (GTK4/libadwaita, adapts to a phone screen) from Flathub.
+# The web app in Brave was unusable at this size; its launcher, if setup made
+# one, goes to ~/.local/share/pa2q-hidden-apps/.
+flatpak install -y --noninteractive flathub so.libdb.dissent || echo "  Dissent not installed"
+# Flatpak apps get the GPU the way host apps do (uwsm env.d/50-pa2q-gpu):
+# Flathub's Mesa has no KGSL Turnip and the sandbox has no /dev/kgsl-3d0, so
+# GTK fell back to lavapipe (CPU) and Dissent crawled. The host's KGSL
+# Turnip build links against nothing the GNOME 51 runtime lacks except
+# SPIRV-Tools (glibc 2.38 and GLIBCXX 3.4.32 needed, runtime has 2.44 and
+# 3.4.36), so a copy of it and those two libraries, with an $ORIGIN rpath, sits
+# in /opt/pa2q-vk where the sandbox can read it. Rerun this after rebuilding
+# /usr/local/lib/libvulkan_freedreno_kgsl_drm.so.
+vk=/opt/pa2q-vk
+if [[ -f /usr/local/lib/libvulkan_freedreno_kgsl_drm.so ]] && command -v patchelf >/dev/null; then
+  install -d "$vk"
+  install -m755 /usr/local/lib/libvulkan_freedreno_kgsl_drm.so /usr/lib/libSPIRV-Tools-opt.so \
+    /usr/lib/libSPIRV-Tools.so "$vk/"
+  patchelf --set-rpath '$ORIGIN' "$vk/libvulkan_freedreno_kgsl_drm.so" "$vk/libSPIRV-Tools-opt.so"
+  printf '{"file_format_version": "1.0.1", "ICD": {"library_path": "%s/libvulkan_freedreno_kgsl_drm.so", "api_version": "1.4.0"}}\n' \
+    "$vk" > "$vk/freedreno_kgsl_icd.json"
+  # devices=all: flatpak has no permission for /dev/kgsl-3d0 alone.
+  for app in so.libdb.dissent; do
+    flatpak info "$app" >/dev/null 2>&1 || continue
+    flatpak override "$app" --device=all --filesystem="$vk:ro" \
+      --env=VK_DRIVER_FILES="$vk/freedreno_kgsl_icd.json" --env=VK_ICD_FILENAMES="$vk/freedreno_kgsl_icd.json" \
+      --env=TU_DEBUG=nocb --env=TU_KGSL_DRM_RENDER=/dev/dri/renderD128 --env=TU_KGSL_DRM_PRIMARY=/dev/dri/card0
+  done
+else
+  echo "  no KGSL Turnip or patchelf: Flatpak apps render on the CPU"
+fi
+# SSH: sshd listens on every interface (USB and Wi-Fi) with no firewall, so
+# keys only. Authorized keys live in ~/.ssh/authorized_keys (root and
+# etonedemid), not here.
+install -Dm644 "$(dirname "$0")/00-pa2q-no-passwords.conf" /etc/ssh/sshd_config.d/00-pa2q-no-passwords.conf
+systemctl reload sshd 2>/dev/null || true
+# Background: omamobile's bar has no tray, so Qt/GTK apps find no
+# StatusNotifierWatcher and Telegram quits when its window closes.
+# pa2q-sni-watcher owns that name with no visible tray (a systemd user unit,
+# plus D-Bus activation); Telegram then closes to it. Both chat apps start
+# hidden at login from Hyprland's autostart (Dissent as a GApplication
+# service: it holds itself while logged in, "Run in Background" defaults on;
+# its own "Start on Login" needs the Background portal, which only GNOME's
+# portal backend has).
+d=$(dirname "$0")
+install -Dm755 "$d/pa2q-sni-watcher" /usr/local/bin/pa2q-sni-watcher
+install -Dm644 "$d/pa2q-sni-watcher.service" /etc/systemd/user/pa2q-sni-watcher.service
+install -d /usr/local/share/dbus-1/services
+printf '[D-BUS Service]\nName=org.kde.StatusNotifierWatcher\nExec=/usr/local/bin/pa2q-sni-watcher\nSystemdService=pa2q-sni-watcher.service\n' \
+  > /usr/local/share/dbus-1/services/org.kde.StatusNotifierWatcher.service
+systemctl --global enable pa2q-sni-watcher.service
+if ! grep -q 'pa2q: chat apps' "$H/.config/hypr/autostart.lua" 2>/dev/null; then
+  cat "$d/autostart-chat.lua" >> "$H/.config/hypr/autostart.lua"
+  chown "$U:$U" "$H/.config/hypr/autostart.lua"
+fi
+if [[ -f $H/.local/share/applications/Discord.desktop ]]; then
+  runuser -u "$U" -- mkdir -p "$H/.local/share/pa2q-hidden-apps"
+  mv "$H/.local/share/applications/Discord.desktop" "$H/.local/share/pa2q-hidden-apps/"
+fi
+
+echo "== display and shell"
+mon=$H/.config/hypr/monitors.lua
+[[ -f $mon && ! -f $BK/monitors.lua.pre ]] && cp "$mon" "$BK/monitors.lua.pre"
+cat > "$mon" <<'LUA'
+-- Galaxy S25+ (pa2q), downstream SDE: DSI-1. The panel offers 1440x3120,
+-- 1080x2340 and 720x1560; FHD+ at 120 Hz, scaled like omamobile's other
+-- 1080-wide phones. Don't change mode, scale or rotation at runtime: this
+-- display stack doesn't survive a second modeset in one boot.
+local omarchy_gdk_scale = 2
+local omarchy_monitor_scale = 2.25
+
+hl.env("GDK_SCALE", tostring(omarchy_gdk_scale))
+hl.monitor({ output = "DSI-1", mode = "1080x2340@120", position = "0x0", scale = omarchy_monitor_scale })
+hl.monitor({ output = "", mode = "preferred", position = "auto", scale = omarchy_monitor_scale })
+LUA
+# Bar and inset sizes from omamobile's OnePlus 13 (dodge): a 1440-wide,
+# ~510 ppi panel, as this one is.
+cat > "$H/.config/omarchy/shell.toml" <<'TOML'
+# Galaxy S25+ (pa2q) overrides for the Omarchy shell (omamobile's dodge values).
+[bar]
+size-horizontal = 48
+
+[spacing]
+huge = 22
+TOML
+# The lock takes the account password; whether it is digits only is unknown.
+runuser -u "$U" -- mkdir -p "$H/.config/omamobile"
+printf 'password\n' > "$H/.config/omamobile/credential"
+chown "$U:$U" "$mon" "$H/.config/omarchy/shell.toml" "$H/.config/omamobile/credential"
+# Settings app (omamobile-settings, local build with the pa2q pages): what this phone offers it. The charge
+# limit uses Samsung's batt_full_capacity; restart waits for the boot-ok marker; Restart into Android uses the
+# existing pkexec boot-switch action.
+for f in charge-limit.conf boot-ok.conf other-os.conf; do
+  install -Dm644 "$(dirname "$0")/omamobile/$f" "/usr/share/omamobile/$f"
+done
+install -Dm644 "$(dirname "$0")/systemd/omamobile-charge-limit-apply.service" /etc/systemd/system/omamobile-charge-limit-apply.service
+systemctl daemon-reload
+systemctl enable --quiet omamobile-charge-limit-apply.service
+echo "done; start with: systemctl restart sddm (or reboot)"

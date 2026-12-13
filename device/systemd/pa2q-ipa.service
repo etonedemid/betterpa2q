@@ -1,0 +1,21 @@
+[Unit]
+Description=Set up the modem's IPA data pipes (pa2q)
+# Mobile data: the formats of rmnet_ipa0's uplink and downlink pipes, which
+# Android's netmgrd sets (see device/pa2q-ipa.c), once per boot, before
+# ModemManager connects. Each data link's rmnet flags come from
+# 80-pa2q-qmapmux.rules.
+ConditionPathExists=/etc/pa2q-modem-online
+DefaultDependencies=no
+After=basic.target pa2q-sim.service
+Wants=pa2q-sim.service
+Conflicts=shutdown.target
+Before=shutdown.target ModemManager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=/usr/local/bin/vendor-up.sh mm-wait
+ExecStart=/usr/local/bin/pa2q-ipa init
+
+[Install]
+WantedBy=multi-user.target

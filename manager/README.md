@@ -1,16 +1,21 @@
-# pa2q Manager
+# ELITa Manager
 
-Android app for postmarketOS on the Galaxy S25+, in the spirit of WOA Helper.
-Needs root (grant it in ReSukiSU).
+Android app for the Galaxy S25+'s Arch Linux side (the phone is called ELITa),
+in the spirit of WOA Helper. Needs root (grant it in ReSukiSU). Version 2.0
+(2026-12-13) is a new look in the Arch desktop's colours and calls the Linux side
+Arch; the partition script is the same. It is signed with a new debug key
+(`~/.android/debug.keystore`; the 1.0 key was lost with the old disk), so 1.0
+had to be uninstalled first. The package name and `/data/adb/pa2q-manager` are
+unchanged.
 
-- **Boot postmarketOS**: backs up Android's boot images, checks pmOS's, writes
+- **Boot Arch**: backs up Android's boot images, checks Arch's, writes
   and verifies them, reboots. Also a quick settings tile and a launcher
   shortcut; all of them ask first.
 - **Backups**: `/data/adb/pa2q-manager/backups/`, kept if the app is removed. A
   new one is only made when the boot images changed.
-- **Install a pmOS image file**: replaces pmOS's boot, vendor_boot or dtbo image;
+- **Install an Arch image file**: replaces Arch's boot, vendor_boot or dtbo image;
   the old one stays as `.prev`.
-- **pmOS storage**: mount at `/mnt/pmosroot`, boot logs, clear failed boots.
+- **Arch storage** (the pmOS_root partition): mount at `/mnt/pmosroot`, boot logs, clear failed boots.
 
 What it refuses: another phone model, a file that is not that kind of image or
 does not fit, a half-Android half-pmOS boot chain. If a write fails it puts the

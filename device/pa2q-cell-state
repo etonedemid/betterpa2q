@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+# pa2q-cell-state: ModemManager's modem as omamobile-sitd's public state.
+#
+# omamobile's quick-settings data tile and the bar's cellular card read
+# /run/omamobile-sit/state.json, which omamobile-sitd (the Pixel modem
+# daemon, omamobile-modem-sit) writes; without it they say "No modem". This
+# phone's modem is ModemManager's, so this writes the same file from it:
+# the "modem" object with the fields the shell reads (present, state,
+# registration, tech, operator, operator_name, plmn, signal, radio, sim,
+# data, voice, sms), no calls, no unread texts. Calls and texts are not
+# done here, so voice and sms are false.
+#
+# It follows ModemManager's D-Bus objects (libmm-glib through GObject
+# introspection): a write on every change, coalesced, and every 30 s.
+# pa2q-cell-state.service runs it (DynamicUser, RuntimeDirectory).
+import json
+import os
+import time
+
+import gi
+
+gi.require_version('ModemManager', '1.0')
+from gi.repository import Gio, GLib, ModemManager as MM  # noqa: E402
+
+OUT = os.environ.get('OMAMOBILE_SIT_STATE', '/run/omamobile-sit/state.json')
+
+# MMModemState, MMModem3gppRegistrationState, MMModemPowerState,
+# MMModemStateFailedReason, MMModemAccessTechnology values.
+STATE_FAILED, STATE_LOCKED, STATE_CONNECTED = -1, 2, 11
+REG = {1: 'home', 5: 'roaming', 6: 'home', 7: 'roaming', 9: 'home', 10: 'roaming',
+       2: 'searching', 0: 'idle', 3: 'denied', 8: 'emergency'}
+POWER_LOW = 2
+FAILED_SIM_MISSING, FAILED_SIM_ERROR = 2, 3
+TECH = ((1 << 15, '5G'), (1 << 14 | 1 << 16 | 1 << 17, 'LTE'),
+        (0x3e0 | 0x3c00, '3G'), (0x1e, '2G'))
+
+
+def tech_name(flags):
+    for mask, name in TECH:
+        if flags & mask:
+            return name
+    return ''
+
+
+class CellState:
+    def __init__(self):
+        bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        self.manager = MM.Manager.new_sync(
+            bus, Gio.DBusObjectManagerClientFlags.DO_NOT_AUTO_START, None)
+        self.spn = {}        # modem path -> the SIM's service provider name
+        self.pending = 0
+        self.manager.connect('object-added', self.added)
+        self.manager.connect('object-removed', lambda *a: self.changed())
+        self.manager.connect('notify::name-owner', lambda *a: self.changed())
+        for obj in self.manager.get_objects():
+            self.watch(obj)
+        self.write()
+        GLib.timeout_add_seconds(30, self.tick)
+
+    def added(self, manager, obj):
+        self.watch(obj)
+        self.changed()
+
+    def watch(self, obj):
+        for iface in (obj.get_modem(), obj.get_modem_3gpp()):
+            if iface:
+                iface.connect('notify', lambda *a: self.changed())
+
+    def changed(self):
+        if not self.pending:
+            self.pending = GLib.timeout_add(300, self.flush)
+
+    def flush(self):
+        self.pending = 0
+        self.write()
+        return GLib.SOURCE_REMOVE
+
+    def tick(self):
+        self.write()
+        return GLib.SOURCE_CONTINUE
+
+    def sim_name(self, path, modem):
+        if path not in self.spn:
+            name = ''
+            try:
+                sim = modem.get_sim_sync(None)
+                name = (sim.get_operator_name() or '') if sim else ''
+            except GLib.Error:
+                pass
+            self.spn[path] = name
+        return self.spn[path]
+
+    def modem(self):
+        for obj in self.manager.get_objects():
+            modem, gpp = obj.get_modem(), obj.get_modem_3gpp()
+            if not modem:
+                continue
+            state = modem.get_state()
+            failed = modem.get_state_failed_reason()
+            if state == STATE_FAILED and failed in (FAILED_SIM_MISSING, FAILED_SIM_ERROR):
+                sim = 'absent'
+            elif state == STATE_LOCKED:
+                sim = 'locked'
+            else:
+                sim = 'ready'
+            reg = REG.get(gpp.get_registration_state(), 'searching') if gpp else 'searching'
+            registered = reg in ('home', 'roaming')
+            code = (gpp.get_operator_code() or '') if gpp else ''
+            name = ((gpp.get_operator_name() or '') if gpp else '').strip()
+            if not name or name.replace(' ', '').isdigit():
+                name = self.sim_name(obj.get_object_path(), modem) if registered else ''
+            quality, _recent = modem.get_signal_quality()
+            return dict(
+                present=True, stage='ready', ready=False,
+                state='registered' if registered else 'searching',
+                registration=reg, tech=tech_name(modem.get_access_technologies()),
+                operator=name or code, plmn=code, operator_name=name,
+                voice=False, sms=False, data=state == STATE_CONNECTED,
+                signal=quality if registered else 0, audio=False,
+                radio='off' if modem.get_power_state() == POWER_LOW else 'on',
+                sim=dict(state=sim), ims='unregistered', apn={},
+                data_available=True, emergency_numbers=['112', '911'],
+                network_time=None)
+        return dict(present=False)
+
+    def write(self):
+        try:
+            modem = self.modem()
+        except GLib.Error as error:
+            print('pa2q-cell-state:', error.message, flush=True)
+            modem = dict(present=False)
+        state = dict(modem=modem, calls=[], sms=dict(unread=0), updated=int(time.time()))
+        tmp = OUT + '.tmp'
+        with open(tmp, 'w') as f:
+            json.dump(state, f)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, OUT)
+
+
+if __name__ == '__main__':
+    CellState()
+    GLib.MainLoop().run()

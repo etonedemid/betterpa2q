@@ -1,0 +1,10 @@
+{
+  "comment": "Paths under ~/Music the player skips. * matches within one folder, ** across folders. Saving this file updates the library.",
+  "exclude": [
+    "*.ogg",
+    "afterbirth/**",
+    "repentance/**",
+    "fight ogg/**",
+    "jingle ogg/**"
+  ]
+}

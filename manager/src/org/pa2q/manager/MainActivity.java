@@ -3,17 +3,21 @@ package org.pa2q.manager;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
+import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
+import android.view.Window;
 import android.view.WindowManager;
-import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
@@ -31,11 +35,13 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
- * WOA Helper style manager for postmarketOS on the Galaxy S25+. All partition
- * work is in assets/pa2qctl.sh, run through su; this class draws the buttons,
- * asks before anything dangerous and shows the script's output.
+ * ELITa Manager: moves the Galaxy S25+ from Android to its Arch Linux side.
+ * All partition work is in assets/pa2qctl.sh, run through su; this class
+ * draws the page, asks before anything that writes and shows the output.
  */
 public class MainActivity extends Activity {
     static final String ACTION_BOOT = "org.pa2q.manager.BOOT";
@@ -44,8 +50,19 @@ public class MainActivity extends Activity {
     private static final String CTL = DATA + "/bin/pa2qctl.sh";
     private static final int PICK_IMAGE = 1;
 
+    // Tokyo Night, like the Arch side's desktop
+    private static final int BG = 0xFF16161E;
+    private static final int CARD = 0xFF1F2335;
+    private static final int LINE = 0xFF2A2F45;
+    private static final int FG = 0xFFC0CAF5;
+    private static final int DIM = 0xFF7F88B0;
+    private static final int ACCENT = 0xFF7AA2F7;
+    private static final int OK = 0xFF9ECE6A;
+    private static final int WARN = 0xFFE0AF68;
+    private static final int BAD = 0xFFF7768E;
+
     private final Handler ui = new Handler(Looper.getMainLooper());
-    private final List<Button> buttons = new ArrayList<>();
+    private final List<View> actions = new ArrayList<>();
     private final Map<String, TextView> rows = new HashMap<>();
     private final Map<String, String> status = new HashMap<>();
 
@@ -55,13 +72,19 @@ public class MainActivity extends Activity {
     private String pickedSlot;
     private LinearLayout page;
     private ProgressBar progress;
-    private TextView console;
+    private View stateDot;
+    private TextView stateText, kernelText, storageText, hintText, mountTitle;
+    private ProgressBar storageBar;
+    private TextView bootButton;
+    private TextView console, outputSummary, outputToggle;
     private ScrollView consoleScroll;
-    private Button mountButton;
 
     @Override
     protected void onCreate(Bundle saved) {
         super.onCreate(saved);
+        Window w = getWindow();
+        w.setStatusBarColor(BG);
+        w.setNavigationBarColor(BG);
         buildUi();
         bootRequested = ACTION_BOOT.equals(getIntent().getAction());
         startup();
@@ -78,167 +101,268 @@ public class MainActivity extends Activity {
 
     // ---------------------------------------------------------------- layout
 
-    private int dp(int v) {
+    private int dp(float v) {
         return Math.round(v * getResources().getDisplayMetrics().density);
+    }
+
+    private GradientDrawable rounded(int fill, float radius) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(fill);
+        d.setCornerRadius(dp(radius));
+        return d;
+    }
+
+    private RippleDrawable ripple(int fill, float radius) {
+        return new RippleDrawable(ColorStateList.valueOf(0x33C0CAF5), rounded(fill, radius),
+                rounded(Color.WHITE, radius));
+    }
+
+    private TextView text(String s, float sp, int color, boolean bold) {
+        TextView t = new TextView(this);
+        t.setText(s);
+        t.setTextSize(sp);
+        t.setTextColor(color);
+        if (bold) t.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        return t;
+    }
+
+    private LinearLayout.LayoutParams fill(int top) {
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2);
+        p.topMargin = dp(top);
+        return p;
+    }
+
+    private LinearLayout card() {
+        LinearLayout c = new LinearLayout(this);
+        c.setOrientation(LinearLayout.VERTICAL);
+        c.setBackground(rounded(CARD, 20));
+        c.setClipToOutline(true);
+        return c;
     }
 
     private void buildUi() {
         ScrollView scroll = new ScrollView(this);
-        scroll.setBackgroundColor(Color.BLACK);
+        scroll.setBackgroundColor(BG);
         scroll.setFitsSystemWindows(true);
+        scroll.setVerticalScrollBarEnabled(false);
         page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
-        page.setPadding(dp(16), dp(16), dp(16), dp(24));
+        page.setPadding(dp(18), dp(20), dp(18), dp(32));
         scroll.addView(page);
 
-        TextView title = new TextView(this);
-        title.setText("pa2q Manager");
-        title.setTextColor(Color.WHITE);
-        title.setTextSize(28);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        page.addView(title);
+        page.addView(text("ELITa", 34, FG, true));
+        page.addView(text("Galaxy S25+ · Android and Arch Linux", 14, DIM, false));
 
         progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         progress.setIndeterminate(true);
+        progress.setIndeterminateTintList(ColorStateList.valueOf(ACCENT));
         progress.setVisibility(View.INVISIBLE);
-        page.addView(progress);
+        page.addView(progress, fill(6));
 
-        LinearLayout card = card();
-        row(card, "Device", "model");
-        row(card, "Kernel", "kernel");
-        row(card, "Boot chain", "chain");
-        row(card, "pmOS kernel", "pmos_kernel");
-        row(card, "pmOS storage", "rootfs");
-        row(card, "Failed pmOS boots", "fails");
-        row(card, "Way back to Android", "return_images");
-        row(card, "Backups", "backups");
-        page.addView(card);
-
-        Button boot = button("Boot postmarketOS", v -> confirmBoot());
-        boot.setBackground(outline(Color.WHITE, Color.WHITE));
-        boot.setTextColor(Color.BLACK);
-        boot.setTextSize(18);
-        boot.setMinHeight(dp(64));
-        page.addView(boot, spaced());
+        buildHero();
+        buildDetails();
 
         section("Boot images");
-        page.addView(button("Check images", v -> run(null, "check")), spaced());
-        page.addView(button("Back up boot images", v -> run(null, "backup")), spaced());
-        page.addView(button("Restore a backup", v -> chooseBackup()), spaced());
-        page.addView(button("Install a pmOS image file", v -> chooseSlot()), spaced());
+        LinearLayout images = card();
+        action(images, "Check images", "Reads every image a switch would write, writes nothing",
+                v -> run(null, "check"));
+        action(images, "Back up boot images", "Saves boot, vendor_boot and dtbo as they are now",
+                v -> run(null, "backup"));
+        action(images, "Restore a backup", "Puts a saved boot chain back",
+                v -> chooseBackup());
+        action(images, "Install an Arch image file",
+                "Replaces Arch's boot, vendor_boot or dtbo image; the old one stays as .prev",
+                v -> chooseSlot());
+        page.addView(images, fill(8));
 
-        section("pmOS storage");
-        mountButton = button("Mount pmOS", v -> toggleMount());
-        page.addView(mountButton, spaced());
-        page.addView(button("Boot log", v -> run(null, "bootlog")), spaced());
-        page.addView(button("Previous boot log", v -> run(null, "bootlog", "prev")), spaced());
-        page.addView(button("Clear failed boots", v -> run(null, "reset-fails")), spaced());
+        section("Arch storage");
+        LinearLayout storage = card();
+        mountTitle = action(storage, "Mount Arch storage", "At /mnt/pmosroot, for file managers and shells",
+                v -> toggleMount());
+        action(storage, "Boot log", "The last Arch boot's journal", v -> run(null, "bootlog"));
+        action(storage, "Previous boot log", "The boot before that", v -> run(null, "bootlog", "prev"));
+        action(storage, "Clear failed boots", "Resets the counter that sends failed boots back to Android",
+                v -> run(null, "reset-fails"));
+        page.addView(storage, fill(8));
 
         section("Phone");
-        page.addView(button("Refresh", v -> refresh()), spaced());
-        page.addView(button("Reboot", v -> confirm("Reboot the phone?", "", "Reboot",
-                () -> run(null, "reboot"))), spaced());
+        LinearLayout phone = card();
+        action(phone, "Refresh", "Reads everything above again", v -> refresh());
+        action(phone, "Reboot", "Restarts Android", v -> confirm("Reboot the phone?", "", "Reboot",
+                () -> run(null, "reboot")));
+        page.addView(phone, fill(8));
 
+        buildOutput();
+        setContentView(scroll);
+        setBusy(true);
+    }
+
+    /** What boots next, the Arch side's kernel and storage, and the big button. */
+    private void buildHero() {
+        LinearLayout hero = card();
+        hero.setPadding(dp(20), dp(18), dp(20), dp(20));
+
+        hero.addView(text("NEXT BOOT", 12, DIM, true));
+        LinearLayout state = new LinearLayout(this);
+        state.setGravity(Gravity.CENTER_VERTICAL);
+        stateDot = new View(this);
+        GradientDrawable dot = new GradientDrawable();
+        dot.setShape(GradientDrawable.OVAL);
+        dot.setColor(DIM);
+        stateDot.setBackground(dot);
+        LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(12), dp(12));
+        dotLp.rightMargin = dp(10);
+        state.addView(stateDot, dotLp);
+        stateText = text("Reading ...", 26, FG, true);
+        state.addView(stateText);
+        hero.addView(state, fill(4));
+
+        kernelText = text("", 13, DIM, false);
+        hero.addView(kernelText, fill(10));
+
+        storageBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        storageBar.setMax(1000);
+        storageBar.setProgressTintList(ColorStateList.valueOf(ACCENT));
+        storageBar.setProgressBackgroundTintList(ColorStateList.valueOf(LINE));
+        hero.addView(storageBar, fill(14));
+        storageText = text("", 13, DIM, false);
+        hero.addView(storageText, fill(2));
+
+        bootButton = text("Boot Arch", 18, BG, true);
+        bootButton.setGravity(Gravity.CENTER);
+        bootButton.setMinHeight(dp(60));
+        bootButton.setBackground(ripple(ACCENT, 16));
+        bootButton.setOnClickListener(v -> confirmBoot());
+        actions.add(bootButton);
+        hero.addView(bootButton, fill(18));
+
+        hintText = text("Backs up Android's boot images first. To come back: Settings → System → "
+                + "Restart into Android on the Arch side.", 12, DIM, false);
+        hero.addView(hintText, fill(10));
+        page.addView(hero, fill(10));
+    }
+
+    private void buildDetails() {
+        section("Details");
+        LinearLayout c = card();
+        c.setPadding(dp(18), dp(8), dp(18), dp(8));
+        detail(c, "Device", "model");
+        detail(c, "Android kernel", "kernel");
+        detail(c, "Failed Arch boots", "fails");
+        detail(c, "Way back to Android", "return_images");
+        detail(c, "Backups", "backups");
+        page.addView(c, fill(8));
+    }
+
+    private void detail(LinearLayout card, String label, String key) {
+        LinearLayout r = new LinearLayout(this);
+        r.setPadding(0, dp(9), 0, dp(9));
+        r.addView(text(label, 14, DIM, false), new LinearLayout.LayoutParams(0, -2, 1));
+        TextView v = text("...", 14, FG, false);
+        v.setGravity(Gravity.END);
+        r.addView(v, new LinearLayout.LayoutParams(0, -2, 1.3f));
+        rows.put(key, v);
+        card.addView(r);
+    }
+
+    /** A tappable row in a card; returns its title so it can be renamed. */
+    private TextView action(LinearLayout card, String title, String detail, View.OnClickListener click) {
+        if (card.getChildCount() > 0) {
+            View rule = new View(this);
+            rule.setBackgroundColor(LINE);
+            LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, Math.max(1, dp(0.7f)));
+            p.leftMargin = dp(18);
+            card.addView(rule, p);
+        }
+        LinearLayout r = new LinearLayout(this);
+        r.setOrientation(LinearLayout.VERTICAL);
+        r.setPadding(dp(18), dp(13), dp(18), dp(13));
+        r.setBackground(new RippleDrawable(ColorStateList.valueOf(0x22C0CAF5), null,
+                new ColorDrawable(Color.WHITE)));
+        TextView t = text(title, 16, FG, true);
+        r.addView(t);
+        r.addView(text(detail, 13, DIM, false), fill(2));
+        r.setOnClickListener(click);
+        actions.add(r);
+        card.addView(r, new LinearLayout.LayoutParams(-1, -2));
+        return t;
+    }
+
+    private void section(String name) {
+        TextView t = text(name.toUpperCase(), 12, DIM, true);
+        t.setLetterSpacing(0.08f);
+        t.setPadding(dp(6), dp(26), 0, 0);
+        page.addView(t);
+    }
+
+    /** The script's output: a summary line, opened to the full log on demand. */
+    private void buildOutput() {
         section("Output");
-        console = new TextView(this);
-        console.setTextColor(Color.LTGRAY);
-        console.setTextSize(11);
+        LinearLayout c = card();
+        LinearLayout head = new LinearLayout(this);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        head.setPadding(dp(18), dp(14), dp(18), dp(14));
+        head.setBackground(new RippleDrawable(ColorStateList.valueOf(0x22C0CAF5), null,
+                new ColorDrawable(Color.WHITE)));
+        outputSummary = text("Nothing yet", 13, DIM, false);
+        outputSummary.setTypeface(Typeface.MONOSPACE);
+        outputSummary.setSingleLine(true);
+        outputSummary.setEllipsize(TextUtils.TruncateAt.END);
+        head.addView(outputSummary, new LinearLayout.LayoutParams(0, -2, 1));
+        outputToggle = text("Show", 14, ACCENT, true);
+        outputToggle.setPadding(dp(12), 0, 0, 0);
+        head.addView(outputToggle);
+        head.setOnClickListener(v -> showOutput(consoleScroll.getVisibility() != View.VISIBLE));
+        c.addView(head);
+
+        console = text("", 11.5f, FG, false);
         console.setTypeface(Typeface.MONOSPACE);
         console.setTextIsSelectable(true);
-        console.setPadding(dp(12), dp(12), dp(12), dp(12));
+        console.setPadding(dp(16), dp(4), dp(16), dp(16));
         consoleScroll = new ScrollView(this);
-        consoleScroll.setBackground(outline(Color.BLACK, 0xFF333333));
         consoleScroll.addView(console);
         // the page scrolls too; let the output keep its own drags
         consoleScroll.setOnTouchListener((v, e) -> {
             v.getParent().requestDisallowInterceptTouchEvent(true);
             return false;
         });
-        page.addView(consoleScroll, new LinearLayout.LayoutParams(-1, dp(260)));
-
-        setContentView(scroll);
-        setBusy(true);
+        consoleScroll.setVisibility(View.GONE);
+        c.addView(consoleScroll, new LinearLayout.LayoutParams(-1, dp(300)));
+        page.addView(c, fill(8));
     }
 
-    private GradientDrawable outline(int fill, int stroke) {
-        GradientDrawable d = new GradientDrawable();
-        d.setColor(fill);
-        d.setStroke(dp(1), stroke);
-        d.setCornerRadius(dp(12));
-        return d;
-    }
-
-    private LinearLayout card() {
-        LinearLayout c = new LinearLayout(this);
-        c.setOrientation(LinearLayout.VERTICAL);
-        c.setPadding(dp(16), dp(10), dp(16), dp(10));
-        c.setBackground(outline(Color.BLACK, 0xFF333333));
-        return c;
-    }
-
-    private void row(LinearLayout card, String label, String key) {
-        LinearLayout r = new LinearLayout(this);
-        r.setPadding(0, dp(5), 0, dp(5));
-        TextView l = new TextView(this);
-        l.setText(label);
-        l.setTextColor(0xFF999999);
-        l.setTextSize(14);
-        r.addView(l, new LinearLayout.LayoutParams(0, -2, 1));
-        TextView v = new TextView(this);
-        v.setText("...");
-        v.setTextColor(Color.WHITE);
-        v.setTextSize(14);
-        v.setGravity(Gravity.END);
-        r.addView(v, new LinearLayout.LayoutParams(0, -2, 1.4f));
-        rows.put(key, v);
-        card.addView(r);
-    }
-
-    private Button button(String text, View.OnClickListener click) {
-        Button b = new Button(this);
-        b.setText(text);
-        b.setAllCaps(false);
-        b.setTextColor(Color.WHITE);
-        b.setTextSize(15);
-        b.setBackground(outline(Color.BLACK, 0xFF666666));
-        b.setStateListAnimator(null);
-        b.setOnClickListener(click);
-        buttons.add(b);
-        return b;
-    }
-
-    private LinearLayout.LayoutParams spaced() {
-        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2);
-        p.topMargin = dp(10);
-        return p;
-    }
-
-    private void section(String name) {
-        TextView t = new TextView(this);
-        t.setText(name);
-        t.setTextColor(Color.WHITE);
-        t.setTextSize(16);
-        t.setTypeface(Typeface.DEFAULT_BOLD);
-        t.setPadding(0, dp(24), 0, 0);
-        page.addView(t);
+    private void showOutput(boolean on) {
+        consoleScroll.setVisibility(on ? View.VISIBLE : View.GONE);
+        outputToggle.setText(on ? "Hide" : "Show");
     }
 
     private void setBusy(boolean on) {
         busy = on;
-        for (Button b : buttons) {
-            b.setEnabled(!on);
-            b.setAlpha(on ? 0.4f : 1f);
+        for (View v : actions) {
+            v.setEnabled(!on);
+            v.setAlpha(on ? 0.45f : 1f);
         }
         progress.setVisibility(on ? View.VISIBLE : View.INVISIBLE);
         // a flash must not race the screen timeout and a sleepy user
         if (on) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        if (!on) updateBootButton();
     }
 
     private void log(String line) {
         console.append(line + "\n");
+        if (!line.isEmpty()) {
+            outputSummary.setText(line);
+            boolean bad = line.startsWith("ERROR") || line.startsWith("Failed");
+            outputSummary.setTextColor(bad ? BAD : DIM);
+            if (bad) showOutput(true);
+        }
         // not fullScroll: it moves focus, and the whole page jumps down with it
         consoleScroll.post(() -> consoleScroll.scrollTo(0, console.getHeight()));
+    }
+
+    private AlertDialog.Builder dialog() {
+        return new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert);
     }
 
     // ------------------------------------------------------------------ root
@@ -273,14 +397,15 @@ public class MainActivity extends Activity {
             if (!isRoot(su)) {
                 ui.post(() -> {
                     setBusy(false);
-                    for (Button b : buttons) {
-                        b.setEnabled(false);
-                        b.setAlpha(0.4f);
+                    for (View v : actions) {
+                        v.setEnabled(false);
+                        v.setAlpha(0.45f);
                     }
-                    log("No root. Open your root manager (ReSukiSU), grant root to");
-                    log("pa2q Manager, then open this app again.");
-                    new AlertDialog.Builder(this).setTitle("Root is needed")
-                            .setMessage("Grant root to pa2q Manager in your root manager, then reopen this app.")
+                    stateText.setText("No root");
+                    setDot(BAD);
+                    log("No root. Grant root to ELITa Manager in ReSukiSU, then open it again.");
+                    dialog().setTitle("Root is needed")
+                            .setMessage("Grant root to ELITa Manager in ReSukiSU, then open this app again.")
                             .setPositiveButton("OK", null).show();
                 });
                 return;
@@ -290,7 +415,7 @@ public class MainActivity extends Activity {
             ui.post(() -> {
                 if (err != null) {
                     setBusy(false);
-                    log("Cannot install the backend: " + err);
+                    log("ERROR: cannot install the backend: " + err);
                     return;
                 }
                 suFlags = flags;
@@ -331,10 +456,11 @@ public class MainActivity extends Activity {
         return "'" + s.replace("'", "'\\''") + "'";
     }
 
-    /** One command at a time; done may be null. Refreshes the dashboard afterwards. */
+    /** One command at a time; done may be null. Refreshes the page afterwards. */
     private void run(Consumer<Integer> done, String... args) {
-        if (busy) return;
+        if (busy || suFlags == null) return;
         setBusy(true);
+        showOutput(true);
         StringBuilder script = new StringBuilder("sh " + CTL);
         for (String a : args) script.append(' ').append(quote(a));
         log("$ " + String.join(" ", args));
@@ -350,6 +476,7 @@ public class MainActivity extends Activity {
     }
 
     private void refresh() {
+        if (suFlags == null) return;
         busy = false;
         setBusy(true);
         status.clear();
@@ -372,45 +499,104 @@ public class MainActivity extends Activity {
         }).start();
     }
 
+    private void setDot(int color) {
+        ((GradientDrawable) stateDot.getBackground()).setColor(color);
+    }
+
     private void showStatus() {
         for (Map.Entry<String, TextView> e : rows.entrySet()) {
             String v = status.get(e.getKey());
             e.getValue().setText(v == null || v.isEmpty() ? "-" : v);
+            e.getValue().setTextColor(FG);
         }
         String chain = status.getOrDefault("chain", "");
-        rows.get("chain").setText(switch (chain) {
-            case "android" -> "Android";
-            case "pmos" -> "postmarketOS (next reboot)";
-            case "mixed" -> "MIXED, restore a backup";
-            case "unknown" -> "pmOS images missing";
-            default -> "-";
-        });
-        rows.get("return_images").setText("yes".equals(status.get("return_images")) ? "Ready" : "Made on first boot");
-        mountButton.setText("yes".equals(status.get("mounted")) ? "Unmount pmOS" : "Mount pmOS");
+        switch (chain) {
+            case "android" -> { stateText.setText("Android"); setDot(OK); }
+            case "pmos" -> { stateText.setText("Arch Linux"); setDot(ACCENT); }
+            case "mixed" -> { stateText.setText("Mixed boot chain"); setDot(BAD); }
+            case "unknown" -> { stateText.setText("Arch images missing"); setDot(WARN); }
+            default -> { stateText.setText("Unknown"); setDot(DIM); }
+        }
+        String k = status.get("pmos_kernel");
+        kernelText.setText(k == null ? "Arch kernel not found" : "Arch kernel  " + k);
+
+        // "86.2 GB free of 123.7 GB"
+        Matcher m = Pattern.compile("([0-9.]+) GB free of ([0-9.]+) GB")
+                .matcher(status.getOrDefault("rootfs", ""));
+        if (m.find()) {
+            double free = Double.parseDouble(m.group(1)), total = Double.parseDouble(m.group(2));
+            storageBar.setProgress(total > 0 ? (int) Math.round((total - free) / total * 1000) : 0);
+            storageText.setText(String.format("Arch storage  %.1f GB free of %.1f GB", free, total));
+        } else {
+            storageBar.setProgress(0);
+            storageText.setText("Arch storage unreadable");
+        }
+
+        TextView fails = rows.get("fails");
+        if (!"0".equals(status.getOrDefault("fails", "0"))) fails.setTextColor(WARN);
+        TextView back = rows.get("return_images");
+        boolean ready = "yes".equals(status.get("return_images"));
+        back.setText(ready ? "Ready" : "Made on the first switch");
+        TextView b = rows.get("backups");
+        String n = status.getOrDefault("backups", "0"), latest = status.getOrDefault("latest_backup", "");
+        b.setText("0".equals(n) ? "None yet" : n + (latest.isEmpty() ? "" : " · latest " + prettyStamp(latest)));
+        mountTitle.setText("yes".equals(status.get("mounted")) ? "Unmount Arch storage" : "Mount Arch storage");
+        updateBootButton();
+    }
+
+    /** 20261105-230638 -> 2026-11-05 23:06 */
+    private static String prettyStamp(String s) {
+        if (!s.matches("\\d{8}-\\d{6}")) return s;
+        return s.substring(0, 4) + "-" + s.substring(4, 6) + "-" + s.substring(6, 8) + " "
+                + s.substring(9, 11) + ":" + s.substring(11, 13);
+    }
+
+    private void updateBootButton() {
+        if (bootButton == null) return;
+        String chain = status.getOrDefault("chain", "");
+        boolean can = "android".equals(chain) || "pmos".equals(chain);
+        bootButton.setText("pmos".equals(chain) ? "Reboot into Arch" : "Boot Arch");
+        if (!busy) {
+            bootButton.setEnabled(can && suFlags != null);
+            bootButton.setAlpha(can && suFlags != null ? 1f : 0.45f);
+        }
+        hintText.setText("mixed".equals(chain)
+                ? "The boot partitions are half Android, half Arch. Restore a backup before switching."
+                : "pmos".equals(chain)
+                ? "Arch's boot images are already written; this only reboots."
+                : "Backs up Android's boot images first. To come back: Settings → System → "
+                        + "Restart into Android on the Arch side.");
     }
 
     // --------------------------------------------------------------- actions
 
     private void confirm(String title, String message, String yes, Runnable action) {
-        new AlertDialog.Builder(this).setTitle(title).setMessage(message)
+        dialog().setTitle(title).setMessage(message)
                 .setPositiveButton(yes, (d, w) -> action.run())
                 .setNegativeButton("Cancel", null).show();
     }
 
     private void confirmBoot() {
         String chain = status.getOrDefault("chain", "");
-        if ("mixed".equals(chain) || "unknown".equals(chain) || chain.isEmpty()) {
-            new AlertDialog.Builder(this).setTitle("Cannot boot postmarketOS")
+        if (!"android".equals(chain) && !"pmos".equals(chain)) {
+            dialog().setTitle("Cannot boot Arch")
                     .setMessage("mixed".equals(chain)
-                            ? "The boot partitions are half Android, half pmOS. Restore a backup first."
-                            : "The pmOS images could not be read. See Output.")
+                            ? "The boot partitions are half Android, half Arch. Restore a backup first."
+                            : "Arch's boot images could not be read. See Output.")
                     .setPositiveButton("OK", null).show();
             return;
         }
-        confirm("Boot postmarketOS?",
-                "Backs up Android's boot images, writes pmOS's and reboots now. Save your work first.\n\n"
-                        + "To come back: the Switch to Android icon in Plasma, or hold Volume Up during boot.",
-                "Boot", () -> run(null, "switch"));
+        if ("pmos".equals(chain)) {
+            confirm("Reboot into Arch?", "Arch's boot images are already in place. Save your work first.",
+                    "Reboot", () -> run(null, "switch"));
+            return;
+        }
+        confirm("Boot Arch?",
+                "Backs up Android's boot images, writes Arch's, checks them and reboots now. "
+                        + "Save your work first.\n\n"
+                        + "To come back: Settings → System → Restart into Android on the Arch side, "
+                        + "or hold Volume Up during boot.",
+                "Boot Arch", () -> run(null, "switch"));
     }
 
     private void toggleMount() {
@@ -428,9 +614,11 @@ public class MainActivity extends Activity {
                     log("No backups yet.");
                     return;
                 }
-                new AlertDialog.Builder(this).setTitle("Restore which backup?")
-                        .setItems(names.toArray(new String[0]), (d, i) -> confirm(
-                                "Restore " + names.get(i) + "?",
+                String[] shown = new String[names.size()];
+                for (int i = 0; i < shown.length; i++) shown[i] = prettyStamp(names.get(i));
+                dialog().setTitle("Restore which backup?")
+                        .setItems(shown, (d, i) -> confirm(
+                                "Restore " + shown[i] + "?",
                                 "Overwrites boot, vendor_boot and dtbo with this backup. "
                                         + "It takes effect on the next reboot.",
                                 "Restore", () -> run(null, "restore", names.get(i))))
@@ -441,7 +629,7 @@ public class MainActivity extends Activity {
 
     private void chooseSlot() {
         String[] slots = {"boot", "vendor_boot", "dtbo"};
-        new AlertDialog.Builder(this).setTitle("Which pmOS image?")
+        dialog().setTitle("Which Arch image?")
                 .setItems(slots, (d, i) -> {
                     pickedSlot = slots[i];
                     Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
@@ -460,6 +648,7 @@ public class MainActivity extends Activity {
         String slot = pickedSlot;
         File tmp = new File(getCacheDir(), "picked.img");
         setBusy(true);
+        showOutput(true);
         log("Reading the picked file ...");
         new Thread(() -> {
             try (InputStream in = getContentResolver().openInputStream(uri);
@@ -467,7 +656,7 @@ public class MainActivity extends Activity {
                 in.transferTo(o);
             } catch (IOException | NullPointerException e) {
                 ui.post(() -> {
-                    log("Cannot read it: " + e);
+                    log("Failed: cannot read it: " + e);
                     setBusy(false);
                 });
                 return;

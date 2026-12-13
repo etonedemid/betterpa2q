@@ -1,0 +1,74 @@
+#!/usr/bin/python3 -I
+# pa2q: the home pill's swipe as on Android. omamobile-shell's HomeSwipe sends
+# any swipe longer than 120 logical px to recent apps; on this phone a normal
+# thumb swipe from the bottom is 230-520 px (log of 2026-12-12), so every swipe
+# opened recents and none went home. After this patch: swipe up and let go is
+# home; swipe up and pause (350 ms, the existing hold timer), or a long slide
+# (past 400 px, about 40% of this screen, decided on release), is recents.
+# The hold timer restarts only when the finger moves more than 12 px, so touch
+# jitter while holding still doesn't keep postponing it.
+#
+# Run by /etc/pacman.d/hooks/90-pa2q-omamobile-swipe.hook after every
+# omamobile-shell install or upgrade. Idempotent; never fails the transaction.
+import sys
+
+path = "/usr/share/omamobile/shell/plugins/omamobile.launcher/Launcher.qml"
+mark = "// pa2q: release is home, pause or a long slide is recents"
+
+old_props = """      property real swipeY: 0
+      property bool recents: false
+      onActiveTranslationChanged: {
+        swipeY = activeTranslation.y
+        // Over the open drawer a swipe only closes it: recent apps from
+        // there left the drawer half open over the next app.
+        if (recents || root.opened) return
+        if (swipeY < -120) {
+          recents = true
+          hold.stop()
+          root.showRecents()
+        } else if (swipeY < -24) {
+          hold.restart()
+        }
+      }
+      onActiveChanged: {
+        if (active) { swipeY = 0; recents = false; return }
+        hold.stop()"""
+
+new_props = """      property real swipeY: 0
+      property bool recents: false
+      property real holdFrom: 0
+      onActiveTranslationChanged: {
+        swipeY = activeTranslation.y
+        // Over the open drawer a swipe only closes it: recent apps from
+        // there left the drawer half open over the next app.
+        if (recents || root.opened) return
+        """ + mark + """
+        if (swipeY < -24 && Math.abs(swipeY - holdFrom) > 12) {
+          holdFrom = swipeY
+          hold.restart()
+        }
+      }
+      onActiveChanged: {
+        if (active) { swipeY = 0; holdFrom = 0; recents = false; return }
+        hold.stop()
+        if (!recents && !root.opened && root.appOnScreen && swipeY < -400) {
+          recents = true
+          root.showRecents()
+        }"""
+
+try:
+    with open(path) as f:
+        text = f.read()
+except OSError as e:
+    print(f"pa2q swipe patch: {e}", file=sys.stderr)
+    sys.exit(0)
+if mark in text:
+    sys.exit(0)
+if text.count(old_props) != 1:
+    print("pa2q swipe patch: Launcher.qml changed upstream; not patched", file=sys.stderr)
+    sys.exit(0)
+with open(path + ".pa2q-new", "w") as f:
+    f.write(text.replace(old_props, new_props))
+import os
+os.replace(path + ".pa2q-new", path)
+print("pa2q swipe patch: applied")

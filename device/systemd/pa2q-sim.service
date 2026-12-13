@@ -1,0 +1,22 @@
+[Unit]
+# Activate the SIM's primary GW provisioning session once the licence chain
+# runs (see `vendor-up.sh sim`). ModemManager starts after it: started first,
+# it fails the modem for good with "sim-missing". Opt-in together with the
+# modem's RF configs: touch /etc/pa2q-modem-online. It takes about a minute
+# after boot: DefaultDependencies=no keeps multi-user.target from waiting.
+Description=Activate the SIM for the modem (pa2q)
+ConditionPathExists=/etc/pa2q-modem-online
+DefaultDependencies=no
+After=basic.target pa2q-qms.service
+Wants=pa2q-qms.service
+Conflicts=shutdown.target
+Before=shutdown.target ModemManager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=8min
+ExecStart=/usr/local/bin/vendor-up.sh sim
+
+[Install]
+WantedBy=multi-user.target

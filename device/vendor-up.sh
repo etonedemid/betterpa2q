@@ -16,6 +16,7 @@
 #                           30s no matter what". Run 'vendor-up.sh alive' as
 #                           soon as you survive, or the phone reboots itself.
 #   vendor-up.sh alive    - resume petting (cancel the deadman timer)
+#   vendor-up.sh qseecomd - pa2q-qseecomd.service's ExecStart (see there)
 #
 # The module list in the initramfs already loads the transports (smp2p,
 # qcom_q6v5_pas, msm_sharedmem, glink_probe, qrtr-smd, mhi, pci-msm-drv), so
@@ -31,6 +32,30 @@ mount_vendor() {
 	mkdir -p /mnt/vendor
 	losetup -r -o $(( ${OFF:-19603456} * 512 )) /dev/loop5 /dev/sda31 2>/dev/null
 	mount -t erofs -o ro /dev/loop5 /mnt/vendor 2>/dev/null && log "vendor mounted"
+}
+
+# The TrustZone licence chain (time_daemon, qseecomd, ssgtzd, qwesd, qms) runs
+# in the vendor chroot, which pa2q-audio.service assembles (pmos-adroot.sh)
+# later than the modem starts. Host mounts propagate in, so wait for them.
+wait_chroot() {
+	R=/opt/adroot
+	i=0
+	until mountpoint -q $R/system && mountpoint -q $R/vendor &&
+		mountpoint -q $R/dev && mountpoint -q $R/proc; do
+		[ $i -lt 600 ] || { log "$1: no vendor chroot after 10 min"; exit 1; }
+		sleep 1; i=$((i + 1))
+	done
+}
+
+# after_daemon NAME SECONDS: wait for the chain's previous daemon, then give
+# it SECONDS to set up (Android's init starts them in this order, too).
+after_daemon() {
+	i=0
+	until pgrep -x "$1" >/dev/null; do
+		[ $i -lt 300 ] || { log "no $1 after 5 min"; exit 1; }
+		sleep 1; i=$((i + 1))
+	done
+	sleep "$2"
 }
 
 case "${1:-}" in
@@ -61,6 +86,34 @@ modem)
 		mkdir -p /lib/firmware/modem-only
 		cp -f /mnt/fw/image/modem.* /mnt/fw/image/modem_dtb.* /lib/firmware/modem-only/ 2>/dev/null
 	fi
+	# Modem crash recovery reloads modem.mdt with firmware_class.path already
+	# reset to "" (below), so it must also be findable in /lib/firmware:
+	# without these links a modem crash ends in "failed to recover" -> panic.
+	for f in /lib/firmware/modem-only/*; do
+		[ -e "/lib/firmware/${f##*/}" ] || ln -s "modem-only/${f##*/}" "/lib/firmware/${f##*/}"
+	done
+	# While it initialises the modem asks over TFTP for its RF calibration
+	# and carrier configs (/readonly/firmware/image/modem_pr/mcfg/...).
+	# tqftpserv looks for them next to modem.mdt, i.e. in /lib/firmware.
+	# Without the RF config the modem stays in 'offline' mode for good and
+	# ModemManager cannot enable it ("Invalid transition").
+	# Opt-in (touch /etc/pa2q-modem-online): once online with a provisioned
+	# SIM the modem checks its feature licences, and without them crashes
+	# ~9 s later with "rtsar_framework.c: Smart Transmit License Check
+	# Failure" (then again after every recovery: online mode survives it).
+	# The licences live in TrustZone's PFM, whose store is rollback-protected
+	# by RPMB; the same flag starts the licence chain that serves them
+	# (pa2q-timed, pa2q-qseecomd with read-only RPMB, pa2q-ssgtzd, pa2q-qwesd,
+	# pa2q-qms; see the qseecomd case). With it (2026-12-12): LTE registers,
+	# no licence crash. Offline (RF off) is stable and Wi-Fi does not need RF.
+	for d in /mnt/fw/image/*/; do
+		d=${d%/}
+		if [ -e /etc/pa2q-modem-online ]; then
+			[ -e "/lib/firmware/${d##*/}" ] || ln -s "$d" "/lib/firmware/${d##*/}"
+		elif [ -L "/lib/firmware/${d##*/}" ]; then
+			rm -f "/lib/firmware/${d##*/}"
+		fi
+	done
 	# rmtfs needs the uio node from msm_sharedmem under the name it expects,
 	# and serves file copies so the real EFS partitions are never written.
 	ln -sf /dev/uio0 /dev/qcom_rmtfs_uio1
@@ -74,12 +127,35 @@ modem)
 	ln -sf modemst2 /var/lib/rmtfs/modem_fs2
 	ln -sf fsg      /var/lib/rmtfs/modem_fsg
 	ln -sf fsc      /var/lib/rmtfs/modem_fsc
-	pidof rmtfs >/dev/null 2>&1 || { /usr/local/bin/rmtfs -o /var/lib/rmtfs -s -v > /var/log/rmtfs.log 2>&1 & sleep 1; }
+	# No -s: this rmtfs finds the modem only as *-mpss-pas or *-mss-pil, and
+	# here it is 4080000.remoteproc-mss, so -s exits ("Failed to get
+	# rprocfd"). The modem is started through sysfs below instead.
+	# rmtfs must outlive this script: started in the background here, it was
+	# killed with pa2q-wifi.service's cgroup at the end of boot, and the modem
+	# lost its EFS server (see pa2q-rmtfs.service).
+	if [ -d /run/systemd/system ]; then
+		systemctl start pa2q-rmtfs.service
+		# The modem reads/writes files over TFTP while it initialises (as
+		# Android's tftp_server serves them); it must be up before the start.
+		systemctl start pa2q-tqftpserv.service 2>/dev/null
+		sleep 1
+	else
+		pidof rmtfs >/dev/null 2>&1 || { /usr/local/bin/rmtfs -o /var/lib/rmtfs -v > /var/log/rmtfs.log 2>&1 & sleep 1; }
+	fi
 	pidof rmtfs >/dev/null 2>&1 || { log "rmtfs failed to start - see /var/log/rmtfs.log"; exit 1; }
 	log "rmtfs running"
 	mount -t debugfs none /sys/kernel/debug 2>/dev/null
 	# Without this a modem crash takes the whole system down.
 	echo enabled > /sys/kernel/debug/remoteproc/remoteproc1/recovery 2>/dev/null
+	# Mobile data: the IPA WAN driver (ipanetm -> rmnet_ipa0) must be loaded
+	# before the modem's FIRST start, as Android does. Then IPA sees the
+	# power-up and the QMI_IPA_INIT_MODEM_DRIVER handshake completes. Loaded
+	# while the modem runs, it BUG()s in ipa3_q6_clnt_svc_arrive (panic). Never
+	# test this with a modem stop/start: a restarted modem stalls on its own
+	# ("DOG detects stalled initialization") and the failed recovery panics.
+	if [ "$(cat /sys/class/remoteproc/remoteproc1/state 2>/dev/null)" = offline ]; then
+		modprobe ipanetm 2>/dev/null || log "ipanetm did not load: no mobile data"
+	fi
 	echo -n /lib/firmware/modem-only > /sys/module/firmware_class/parameters/path
 	echo start > /sys/class/remoteproc/remoteproc1/state 2>/dev/null
 	# firmware_class.path is a GLOBAL kernel parameter, not scoped to this
@@ -212,7 +288,7 @@ audio)
 		mount -o ro /dev/disk/by-partlabel/dsp_a /mnt/vendor/dsp 2>/dev/null
 
 	# PDR needs pd-mapper serving the maps before the ADSP is asked for a PD.
-	pidof pd-mapper >/dev/null 2>&1 || rc-service pd-mapper start >/dev/null 2>&1
+	pidof pd-mapper >/dev/null 2>&1 || systemctl start pd-mapper >/dev/null 2>&1
 	pidof pd-mapper >/dev/null 2>&1 || log "audio: pd-mapper not running"
 
 	if [ "$(cat /sys/class/remoteproc/remoteproc0/state 2>/dev/null)" != "running" ]; then
@@ -226,7 +302,7 @@ audio)
 	# becomes ready. pmos-audiopd holds the fd, so it must keep running.
 	if [ -e /dev/fastrpc-adsp-secure ]; then
 		pidof pmos-audiopd >/dev/null 2>&1 ||
-			rc-service pmos-audiopd start >/dev/null 2>&1
+			systemctl start pmos-audiopd >/dev/null 2>&1
 		sleep 2
 	fi
 
@@ -297,8 +373,163 @@ alive)
 	echo 1 > /sys/module/gh_wdt_tame/parameters/pet 2>/dev/null &&
 		log "petting resumed" || log "no gh_wdt_tame pet parameter"
 	;;
+time_daemon)
+	# pa2q-timed.service (PrivateMounts=yes: these mounts stay in its own
+	# namespace). The vendor time_daemon serves @time_genoff (an abstract
+	# socket, so every namespace reaches it), which qseecomd's time listener
+	# asks when TrustZone wants the time (QWES licences check it).
+	wait_chroot time_daemon
+	mount -t tmpfs -o mode=0771 timed-data $R/data || exit 1
+	mkdir -p $R/data/vendor/time $R/data/.p/lower $R/data/.p/upper $R/data/.p/work
+	mount -o ro,noload /dev/disk/by-partlabel/persist $R/data/.p/lower || exit 1
+	mount -t overlay -o lowerdir=$R/data/.p/lower,upperdir=$R/data/.p/upper,workdir=$R/data/.p/work \
+		persist-ovl $R/mnt/vendor/persist || exit 1
+	# Seed the offsets (Android keeps them on its encrypted /data): an int64
+	# of ms from the RTC per time base. Without them TZ and the modem get
+	# the bare RTC (1970). Bases: 1 TOD, 2 USER, 3 SECURE, 12 UTC, 13 (qwes).
+	python3 - $R/data/vendor/time <<'PY' || exit 1
+import struct, sys, time
+rtc = int(open("/sys/class/rtc/rtc0/since_epoch").read())
+off = int(time.time() * 1000) - rtc * 1000
+for b in (1, 2, 3, 12, 13):
+    open("%s/ats_%d" % (sys.argv[1], b), "wb").write(struct.pack("<q", off))
+PY
+	log "time_daemon: starting"
+	exec chroot $R /system/bin/sh -c 'LD_PRELOAD=/system/lib64/libbinder.so:/pa2q-qsee-root-shim.so LD_LIBRARY_PATH=/vendor/lib64 exec /vendor/bin/time_daemon'
+	;;
+qseecomd)
+	# pa2q-qseecomd.service runs this with PrivateMounts=yes: every mount
+	# below stays in its own namespace. The vendor qseecomd serves
+	# TrustZone's listeners (GP file system on persist, SSD, RPMB, GPT,
+	# time, ...). TZ's licence store (PFM, which the modem's Smart Transmit
+	# licence comes from) is rollback-protected by RPMB: without RPMB every
+	# QWES call fails with error 20 and the modem crashes once online.
+	# Nothing it can write is real:
+	# - persist: read-only, noload (no journal replay);
+	# - /data (tzstorage, misc/qsee): tmpfs;
+	# - ssd: a tmpfs copy at /dev/block/bootdevice/by-name/ssd (all its
+	#   listeners abort if it can't open one);
+	# - RPMB: read-only. librpmb looks for /dev/0:0:0:49476 (the RPMB well-
+	#   known LU) and /dev/ufs-bsg0 (UFS descriptor queries, fatal if
+	#   missing), and picks UFS from where /dev/block/bootdevice points. Both
+	#   nodes are bound in here only (empty placeholder files in the host
+	#   /dev are the mount points; the kernel has ufs-bsg0 but /dev doesn't).
+	#   pa2q-rpmb-ro-shim.so sits between librpmb and them: RPMB reads and
+	#   UFS query reads pass, every write or key frame is refused, anything
+	#   unknown latches it shut; it also makes any block device open
+	#   read-only (the GPT listener finds UFS now, but no disk in here).
+	#   Its log: /run/pa2q-rpmb/shim.log.
+	wait_chroot qseecomd
+	after_daemon time_daemon 4
+	mkdir -p $R/mnt/vendor/persist $R/data /run/pa2q-rpmb
+	mount -o ro,noload /dev/disk/by-partlabel/persist $R/mnt/vendor/persist || exit 1
+	mount -t tmpfs -o mode=0771 qsee-data $R/data &&
+		mkdir -p $R/data/vendor/tzstorage $R/data/misc/qsee $R/data/pa2q-rpmb $R/data/pa2q-dev &&
+		mount --bind /run/pa2q-rpmb $R/data/pa2q-rpmb || exit 1
+	U=platform/soc/1d84000.ufshc
+	mount -t tmpfs -o mode=0755 qsee-block $R/dev/block &&
+		mkdir -p $R/dev/block/$U/by-name &&
+		ln -s $U $R/dev/block/bootdevice &&
+		dd if=/dev/disk/by-partlabel/ssd of=$R/dev/block/$U/by-name/ssd \
+			bs=8192 count=1 status=none || exit 1
+	[ -f $R/pa2q-rpmb-ro-shim.so ] || { log "qseecomd: no RPMB shim, not starting"; exit 1; }
+	mknod -m 600 $R/data/pa2q-dev/ufs-bsg0 c $(tr : ' ' < /sys/class/bsg/ufs-bsg0/dev) || exit 1
+	for n in 0:0:0:49476 ufs-bsg0; do
+		[ -e $R/dev/$n ] || : > $R/dev/$n
+		chmod 600 $R/dev/$n
+	done
+	mount --bind /dev/bsg/0:0:0:49476 $R/dev/0:0:0:49476 &&
+		mount --bind $R/data/pa2q-dev/ufs-bsg0 $R/dev/ufs-bsg0 || exit 1
+	log "qseecomd: starting (persist ro, ssd copy, RPMB read-only)"
+	# /vendor/lib64 first: the system libxml2 needs the i18n APEX. The
+	# system libbinder for the system libbinder_ndk (libops, the HDCP
+	# listener). pa2q-qsee-root-shim.so keeps it root: it would switch to
+	# uid 1000, which is the desktop user here (see the shim).
+	exec chroot $R /system/bin/sh -c 'PA2Q_RPMB_LOG=/data/pa2q-rpmb/shim.log LD_PRELOAD=/system/lib64/libbinder.so:/pa2q-qsee-root-shim.so:/pa2q-rpmb-ro-shim.so LD_LIBRARY_PATH=/vendor/lib64 exec /vendor/bin/qseecomd'
+	;;
+ssgtzd)
+	# pa2q-ssgtzd.service. Qualcomm's SSG TZ daemon: hosts the QWES and
+	# sec_channel services, the TZ side of qwesd and qms, and the modem's
+	# MinkModemOpener (QRTR 5009/5013). Android runs it as system:
+	# pa2q-as-system-shim.so reports uid 1000 while it stays root. Its init
+	# sockets come from pa2q-ssgtzd-run.
+	wait_chroot ssgtzd
+	after_daemon qseecomd 8
+	log "ssgtzd: starting"
+	PA2Q_SSGTZD_PRELOAD=/system/lib64/libbinder.so:/pa2q-as-system-shim.so \
+		exec /usr/local/lib/pa2q/pa2q-ssgtzd-run
+	;;
+qwesd)
+	# pa2q-qwesd.service. The QWES licence daemon (Android: user system,
+	# group system inet; /data/vendor/qwes, here tmpfs).
+	wait_chroot qwesd
+	after_daemon ssgtzd 10
+	mount -t tmpfs -o mode=0771 qwesd-data $R/data && mkdir -p $R/data/vendor/qwes || exit 1
+	log "qwesd: starting"
+	exec chroot $R /system/bin/sh -c 'LD_PRELOAD=/system/lib64/libbinder.so:/pa2q-qsee-root-shim.so:/pa2q-as-system-shim.so LD_LIBRARY_PATH=/vendor/lib64 exec /vendor/bin/qwesd'
+	;;
+qms)
+	# pa2q-qms.service. QWES/QMS (LicenseModule, a QMI ModemInterface). It
+	# drops itself (minijail) to uid/gid 1001, Android's radio (qms.rc: radio
+	# radio). /pa2q-lib holds libcom.android.tethering.connectivity_native.so
+	# from com.android.tethering.capex, which it links.
+	wait_chroot qms
+	after_daemon qwesd 8
+	mount -t tmpfs -o mode=0771 qms-data $R/data &&
+		mkdir -p $R/data/vendor/qms/qhcp $R/data/vendor/qms_logs/main \
+			$R/data/vendor/qms_logs/other $R/data/vendor/qms_logs/config &&
+		chown -R 1001:1001 $R/data/vendor/qms $R/data/vendor/qms_logs || exit 1
+	# pa2q-qms-wakelock-shim.so: its first wake lock waits for binder's
+	# service manager for good; the shim makes that wait sleep instead of
+	# spinning a core at 100% (see the shim).
+	[ -e $R/pa2q-qms-wakelock-shim.so ] || { log "qms: no wake lock shim"; exit 1; }
+	log "qms: starting"
+	exec chroot $R /system/bin/sh -c 'LD_PRELOAD=/system/lib64/libbinder.so:/pa2q-qms-wakelock-shim.so LD_LIBRARY_PATH=/vendor/lib64:/pa2q-lib exec /vendor/bin/qms'
+	;;
+sim)
+	# pa2q-sim.service, which ModemManager starts after. On Android the RIL
+	# activates the SIM's primary GW provisioning session; nothing does here,
+	# and ModemManager then fails the modem for good with "sim-missing" ("GW
+	# primary session index unknown"). Once the session is active the modem
+	# checks its feature licences (Smart Transmit) within seconds and crashes
+	# without them, so the licence chain (up to qms) comes first. The AID is
+	# the card's own USIM application (first slot that has one).
+	after_daemon qms 15
+	i=0
+	while :; do
+		st=$(qmicli -d qrtr://0 --uim-get-card-status 2>/dev/null)
+		if printf '%s\n' "$st" | grep -q "Primary GW: *slot"; then
+			log "sim: primary GW session already active"
+			exit 0
+		fi
+		usim=$(printf '%s\n' "$st" | awk '
+			/^Slot \[/ { slot = $2; gsub(/[^0-9]/, "", slot); u = 0 }
+			/Application type:/ { u = ($0 ~ /usim/) }
+			u && /Application ID:/ { getline; gsub(/[ \t]/, ""); print slot, $0; exit }')
+		[ -n "$usim" ] && break
+		[ $i -lt 60 ] || { log "sim: no USIM application after 2 min"; exit 1; }
+		sleep 2; i=$((i + 1))
+	done
+	set -- $usim
+	qmicli -d qrtr://0 --uim-change-provisioning-session="slot=$1,activate=yes,session-type=primary-gw-provisioning,aid=$2" >/dev/null &&
+		log "sim: primary GW session activated (slot $1)" ||
+		{ log "sim: provisioning failed"; exit 1; }
+	;;
+mm-wait)
+	# ModemManager's ExecStartPre (ModemManager.service.d/50-pa2q-modem.conf).
+	# MM must see the modem's QMI services (port qrtr0) before or together
+	# with rmnet_ipa0: probed alone first, rmnet_ipa0 (a virtual netdev, no
+	# driver) is dropped for good and the modem is never created ("Missing
+	# net port"). Waits for DMS on the modem's node, 30 s at most.
+	i=0
+	while [ $i -lt 60 ] && ! { [ -e /sys/class/net/rmnet_ipa0 ] &&
+		qrtr-lookup 2>/dev/null | awk '$1 == 2 && $4 == 0 { f = 1 } END { exit !f }'; }; do
+		sleep 0.5; i=$((i + 1))
+	done
+	[ $i -lt 60 ] || log "mm-wait: no modem after 30 s, starting ModemManager anyway"
+	;;
 *)
-	echo "usage: vendor-up.sh {gpu|modem|display|deadman|alive}" >&2
+	echo "usage: vendor-up.sh {gpu|modem|display|wifi|audio|mm-wait|deadman|alive|time_daemon|qseecomd|ssgtzd|qwesd|qms|sim}" >&2
 	exit 2
 	;;
 esac

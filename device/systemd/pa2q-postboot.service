@@ -1,0 +1,13 @@
+[Unit]
+# The SoC's post-boot power tuning that Android's init applies (deep CPU idle,
+# no boot boost, core_ctl, WALT and bus tuning): see /usr/local/bin/pa2q-postboot.
+Description=SoC post-boot power tuning (pa2q)
+After=systemd-modules-load.service pa2q-thermal.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/pa2q-postboot
+
+[Install]
+WantedBy=multi-user.target

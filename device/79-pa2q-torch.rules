@@ -1,0 +1,5 @@
+# pa2q: the desktop user (group video) may switch the torch, from the double
+# press of power (pa2q-omamobile-keys runs pa2q-torch toggle): the two PM8550
+# flash channels it uses and the switch LED that lights them.
+# Install: /etc/udev/rules.d/
+SUBSYSTEM=="leds", KERNEL=="led:torch_2|led:torch_3|led:switch_2", RUN+="/usr/bin/chgrp video /sys%p/brightness", RUN+="/usr/bin/chmod g+w /sys%p/brightness"

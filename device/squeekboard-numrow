@@ -1,0 +1,36 @@
+#!/usr/bin/env python3
+# squeekboard-numrow LAYOUT.yaml...: run as the user. Writes edited copies of
+# omamobile's squeekboard layouts into ~/.local/share/squeekboard/keyboards/
+# (replacing the links omamobile-setup-user made), each with a 1-0 row, same
+# height as the letter keys, under the action row of the letter views.
+# Edited copies of omamobile's squeekboard us/ru layouts with a digit row.
+import os, sys
+K = "/usr/share/omamobile/squeekboard/keyboards"
+D = os.path.expanduser("~/.local/share/squeekboard/keyboards")
+NOTE = ("# pa2q: omamobile's layout plus a number row (n1..n0) under the action row\n"
+        "# on the letter views. A file of the user's own, so omamobile-setup-user\n"
+        "# leaves it alone; an omamobile update to the original won't reach it.\n")
+for name in sys.argv[1:]:
+    lines = open(os.path.join(K, name)).read().split("\n")
+    out, section, view, done_outline, done_buttons, rows = [], None, None, False, False, 0
+    for l in lines:
+        if not l.startswith(" ") and l.endswith(":"):
+            section = l[:-1]
+        out.append(l)
+        if section == "outlines" and l.startswith("    hide:") and not done_outline:
+            out.append("    numrow:        { width: 35.657, height: 52 }"); done_outline = True
+        if section == "views" and l.startswith("    ") and not l.startswith("     ") and l.rstrip().endswith(":"):
+            view = l.strip()[:-1]
+        if section == "views" and view in ("base", "upper") and l.strip() == '- "Mic Paste Emoji Hide"':
+            out.append('        - "n1 n2 n3 n4 n5 n6 n7 n8 n9 n0"'); rows += 1
+        if l == "buttons:" and not done_buttons:
+            for d in "1234567890":
+                out += ["    n%s:" % d, '        keysym: "%s"' % d, '        label: "%s"' % d,
+                        '        outline: "numrow"']
+            done_buttons = True
+    assert done_outline and done_buttons and rows == 2, (name, done_outline, done_buttons, rows)
+    dst = os.path.join(D, name)
+    tmp = dst + ".tmp"
+    open(tmp, "w").write(NOTE + "\n".join(out))
+    os.replace(tmp, dst)          # replaces the symlink itself
+    print("wrote", dst)

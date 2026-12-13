@@ -11,3 +11,14 @@ device/pa2q-greeter-*.png
 
 # python bytecode
 __pycache__/
+
+# out-of-tree kernel module build leftovers
+*.cmd
+*.mod
+*.mod.c
+modules.order
+Module.symvers
+kernel/pa2q-dmic-routes/pa2q.symvers
+
+# personal: points a home server's public name at its LAN address
+device/90-pa2q-qwen4-hairpin

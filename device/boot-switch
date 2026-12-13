@@ -51,6 +51,10 @@ android)
 	OVERLAY="$DIR/android/dtbo_a.img"
 	;;
 pmos)
+	# Since 2026-12-12 boot-ns-heap.img is the build whose splashcon draws the
+	# Omarchy logo (kernel/splashcon-logo); boot-ns-heap-text.img next to it
+	# shows the kernel log, for debugging a boot. Same name as before because
+	# pa2qctl.sh on the Android side writes boot-ns-heap.img when switching back.
 	KERNEL="$DIR/pmos/boot-ns-heap.img"
 	RAMDISK="$DIR/pmos/vendor_boot-current.img"
 	OVERLAY="$DIR/pmos/dtbo-noidlepc-nocbc.img"

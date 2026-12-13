@@ -116,14 +116,17 @@ def main():
         now = time.monotonic()
         if now >= next_check:
             next_check = now + 1.0
-            paused = gamescope_running()
             if pad is None:
                 pad = find_pad()
                 if pad is not None:
                     ranges = {a: axis_range(pad, a) for a in (ABS_X, ABS_Y, ABS_Z, ABS_RZ)}
                     sticks = dict.fromkeys(ranges, 0.0)
+            # Scanning every process is most of this script's idle CPU: only
+            # while a pad is there to pause.
+            if pad is not None:
+                paused = gamescope_running()
         if pad is None:
-            time.sleep(1.0)
+            time.sleep(3.0)
             continue
         moving = any(curve(v) for v in sticks.values())
         ready = select.select([pad], [], [], TICK if moving else 1.0)[0]

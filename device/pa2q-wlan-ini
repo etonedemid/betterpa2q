@@ -1,0 +1,21 @@
+#!/bin/sh
+# pa2q: the Wi-Fi driver's ini with firmware logging off.
+#
+# qca_cld3_kiwi_v2 reads /lib/firmware/wlan/qca_cld/kiwi_v2/WCNSS_qcom_cfg.ini
+# (a link to the vendor's copy) when it loads. By default the firmware streams
+# its debug log to the host, which forwards it, with the driver's own logs, to
+# Android's cnss_diag over the cld80211 netlink family (app ids 27 and 28).
+# Nothing listens here: every message fails and logs "send msg to cld80211
+# fails", ~20 lines a second (81k in one boot), each one a host wakeup.
+# gEnablefwlog=0 stops the firmware side. Replaces the link with a copy of
+# the vendor ini plus that line (before END: the parser stops there).
+# Takes effect at the next driver load (reboot). Undo: put the link back,
+#   ln -sf /vendor/etc/wifi/kiwi_v2/WCNSS_qcom_cfg.ini <ini>
+set -e
+ini=/lib/firmware/wlan/qca_cld/kiwi_v2/WCNSS_qcom_cfg.ini
+src=/opt/adroot/vendor/etc/wifi/kiwi_v2/WCNSS_qcom_cfg.ini
+tmp=$ini.pa2q.$$
+awk '/^END/ && !done { print "# pa2q: no firmware log stream (see pa2q-wlan-ini)"; print "gEnablefwlog=0"; done = 1 } { print }' "$src" > "$tmp"
+grep -q '^gEnablefwlog=0$' "$tmp"
+mv -f "$tmp" "$ini"
+echo "pa2q-wlan-ini: $ini written"
