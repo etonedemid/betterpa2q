@@ -1,0 +1,19 @@
+[Unit]
+# The vendor qwesd (QWES licences); restarts with ssgtzd. Part of the
+# TrustZone licence chain (pa2q-timed, pa2q-qseecomd, pa2q-ssgtzd, pa2q-qwesd,
+# pa2q-qms; see vendor-up.sh). Opt-in together with the modem's RF configs:
+# touch /etc/pa2q-modem-online.
+Description=Vendor qwesd: QWES licence daemon (pa2q)
+ConditionPathExists=/etc/pa2q-modem-online
+After=pa2q-audio.service pa2q-ssgtzd.service
+Wants=pa2q-ssgtzd.service
+PartOf=pa2q-ssgtzd.service
+
+[Service]
+PrivateMounts=yes
+ExecStart=/usr/local/bin/vendor-up.sh qwesd
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

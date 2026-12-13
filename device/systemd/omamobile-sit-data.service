@@ -1,0 +1,17 @@
+[Unit]
+Description=Mobile data (pa2q: NetworkManager's GSM connections)
+# omamobile's shell shows mobile data on while this unit is active and
+# switches it with "omamobile-sit data on|off" (device/pa2q-omamobile-sit):
+# start/stop, allowed for the active wheel user by
+# 50-omamobile-sit-data.rules. Started at boot, like on the Pixel.
+ConditionPathExists=/etc/pa2q-modem-online
+After=NetworkManager.service ModemManager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/pa2q-mobile-data up
+ExecStop=/usr/local/bin/pa2q-mobile-data down
+
+[Install]
+WantedBy=multi-user.target

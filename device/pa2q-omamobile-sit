@@ -1,0 +1,16 @@
+#!/bin/sh
+# pa2q: omamobile-sit for a ModemManager modem (installed as
+# /usr/local/bin/omamobile-sit). omamobile's shell switches mobile data with
+# "omamobile-sit data on|off" (the quick-settings tile, the bar's cellular
+# card) and shows it on while omamobile-sit-data.service is active; the real
+# command talks to omamobile-sitd, the Pixel modem daemon. Here the unit
+# brings NetworkManager's GSM connections up and down (pa2q-mobile-data),
+# and the state comes from pa2q-cell-state.
+state=${OMAMOBILE_SIT_STATE:-/run/omamobile-sit/state.json}
+case "$1 $2" in
+"data on") exec systemctl start omamobile-sit-data.service ;;
+"data off") exec systemctl stop omamobile-sit-data.service ;;
+"status --json"|"status ") exec cat "$state" ;;
+esac
+echo "usage: omamobile-sit data on|off | status [--json]" >&2
+exit 2

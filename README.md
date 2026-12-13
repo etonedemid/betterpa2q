@@ -15,15 +15,19 @@ here under [`kernel/`](kernel/) so the whole picture is in one place.
 ## Status at a glance
 
 - Wi-Fi - yes
-- Display - yes, KDE Plasma (Wayland), autologin, screen off/on works (needs `debugcc_sun`, see below)
+- Display - yes, omamobile (Omarchy + Hyprland) since 2026-12-12, KDE Plasma before; autologin, screen off/on works (needs `debugcc_sun`, see below)
 - GPU - yes, Adreno 830 via turnip (KGSL), OpenGL ES 3.2 via zink
 - Audio - speaker yes (vendor AGM bridge to a PipeWire sink)
 - USB dock - yes, HDMI too in gaming mode: plug and play, TV resolution, TV sound, touch off while docked (see below)
 - Charging - yes, full support
-- Boot log - yes, scrolling kernel log on the panel (splashcon), then the journal on DRM (device/pa2q-bootlog) until SDDM; no UART needed
+- Power - Omarchy's power profiles (battery saver tile), Android's SoC post-boot tuning; screen-off idle ~130 mA (see Power below)
+- Torch - double press of the power key (`pa2q-torch`, omamobile-keys wrapper; no lock)
+- Boot screen - the Omarchy logo from ~1 s until Hyprland draws (splashcon, logo build); the kernel-log build is kept for debugging, and `/proc/last_kmsg` has the previous boot's log; no UART needed
 - Bluetooth - yes (`pa2q-bt`, see below)
 - Sensors / auto-rotate - no (4-finger double tap rotates)
-- Cellular, camera - no
+- Cellular - LTE registers, no licence crash (opt-in, see the modem section); mobile data works (IPv4, autoconnects, Wi-Fi stays the default route)
+- Calls - on LTE through CS fallback: an incoming call connects and the caller is heard in the earpiece; the mic doesn't reach them yet, nothing rings (see Telephony); SMS receive works
+- Camera - no frame yet: the vendor HAL configures the rear camera in a chroot test, then crashes in Samsung's autofocus library (see Cameras)
 
 ---
 
@@ -54,10 +58,40 @@ device/          on-device tools
   pa2q-gpu.sh               GPU env for Plasma (turnip KGSL ICD, zink)
   turnip-kgsl-*.patch       turnip fixes for KGSL presentation
   pa2q-speaker-bridge       PipeWire sink -> vendor agmplay
+  pa2q-mic-shim.c           mic capture inside the bridge's agmplay
+  pa2q-qsee-root-shim.c     keeps the vendor qseecomd root (no uid 1000 drop)
+  pa2q-rpmb-ro-shim.c       qseecomd preload: RPMB and UFS queries read-only
+  pa2q-as-system-shim.c     ssgtzd/qwesd preload: report uid 1000 (Android's system)
+  pa2q-ssgtzd-run           start the vendor ssgtzd with its init sockets
+  pa2q-rpmb-read.py         read-only RPMB reader: write counter, data dump
+  pa2q-qms-wakelock-shim.c  qms preload: its property wait sleeps instead of spinning
+  pa2q-ppd-walt-shim.c      power-profiles-daemon preload: keep the walt governor
+  pa2q-postboot             Android's post-boot SoC tuning (deep idle, core_ctl, WALT)
+  pa2q-wlan-ini             Wi-Fi ini without the firmware log stream
+  pa2q-wifi-powersave.conf  NetworkManager: Wi-Fi power save on
+  pmos-thermald             thermal caps through msm_performance's QoS request
+  pa2q-torch                torch on/off/toggle (flash LED class + switch LED)
+  pa2q-omamobile-keys       /usr/local/bin/omamobile-keys: power double press = torch, no lock
+  79-pa2q-torch.rules       udev: group video may write the torch LEDs
+  pa2q-ipa.c                IPA data pipes, mux channel and rmnet flags (netmgrd's job)
+  systemd/pa2q-ipa.service  pa2q-ipa init once per boot, before ModemManager
+  80-pa2q-qmapmux.rules     pa2q-ipa link on each new MM data link (qmapmux*)
+  pa2q-rmnet.conf           modules-load.d: rmnet_core for MM's data links
+  pa2q-mm-ipa-shim.c        ModemManager preload: rmnet_ipa0 driver/endpoints, qmapmux lower link,
+                            keeps rmnet_ipa0 up, works around MM's netlink use-after-free
+  tqftpserv-qrtr-node.patch tqftpserv fix for this kernel's QRTR name service
   pa2q-rotate-gesture       4-finger double tap rotates the screen
   pa2q-gamepad-desktop      gamepad as mouse/keys in Plasma
   dispcap                   capture the panel framebuffer
   00-pa2q-no-passwords.conf sshd drop-in: key logins only
+  pa2q-call-audio           call audio: ModemManager's calls -> vendor PAL voice-call stream
+  systemd/pa2q-call-audio.service
+  pa2q-callaudio-run        runs pa2q-callaudio.so in the vendor chroot (own namespace, binderfs)
+  pa2q-callaudio.c          the PAL voice-call stream; capture/tone tests, live control file
+  pa2q-binder-shim.c        binder services in the vendor chroot (private binderfs, servicemanager)
+  pa2q-camtest.c            a frame from the vendor camera HAL in the chroot (in progress)
+  pa2q-cell-state           ModemManager's modem as omamobile's cellular quick-settings state
+  brave-origin-flags.conf   Brave flags that make pages draw correctly on this GPU
 ```
 
 ---
@@ -145,6 +179,36 @@ splashcon uses `phys_to_virt()` + `dcache_clean_poc()` after every update so the
 display controller sees the stores. Enable with `CONFIG_SPLASH_CONSOLE`
 (pa2q-specific; do not enable elsewhere).
 
+#### `splashcon`: the logo build (since 2026-12-12)
+
+The downstream tree, clang r510928 and the KMI baseline that built the running
+kernel were lost with the old disk, so the logo is a patch of the existing
+Image rather than a rebuild:
+[`kernel/splashcon-logo/logo_thread.c`](kernel/splashcon-logo/logo_thread.c)
+is a new body for `log_thread()` (fill the visible 1440x3120 with `#1a1b26`,
+draw the 80x19-block wordmark at 10 px per block, flush, then idle until
+stopped), and
+[`patch-image.py`](kernel/splashcon-logo/patch-image.py)` KALLSYMS IN.img
+OUT.img` compiles it, links it at `log_thread`'s address against the
+kernel's own symbols (`/proc/kallsyms`, relative to `_text`) and writes it over
+the old body in the boot image. Only those bytes change (1314 of them). It
+keeps the entry address and the kCFI type hash before it (kthread() calls the
+thread indirectly), is built with pac-ret like the kernel (the CPU has PAC, so
+the boot-time PAC-to-SCS rewrite never runs), leaves x18 alone, and refuses an
+Image whose `log_thread` doesn't start with `paciasp` or a body that doesn't
+fit (630 of 1400 bytes). The region check is the original's, as compiled:
+64-byte `struct page`, vmemmap base `0xfffffffe00000000`, `PG_reserved` = bit
+14. `kernel/splashcon.c` (the text version) is unchanged, and so is its init:
+it clears the buffer and starts the thread.
+
+On the phone: `/var/lib/dualboot/pmos/boot-ns-heap.img` is now this build
+(sha256 `ae389c20...`), so both `boot-switch pmos` and the Android side's
+`pa2qctl.sh switch` (which hard-codes that name) write it;
+`boot-ns-heap-text.img` next to it is the text-log kernel, for debugging a
+boot. Recovery if a patched kernel
+doesn't boot: Download mode, `heimdall flash --BOOT_A
+backups/2026-12-12-arch/boot_a.img`.
+
 ### Serial console — `EARLYCON.md`
 
 If you *do* have the UART jig: [`kernel/EARLYCON.md`](kernel/EARLYCON.md) documents
@@ -221,6 +285,50 @@ runlevel so the two stacks don't fight over the DSP.
   default 64 KiB pipes the never-suspending sink kept them full and audio lagged
   by up to ~0.7 s.
 
+### Audio - internal microphone (2026-12-12)
+
+Two separate faults kept the mic silent:
+
+- **The kernel card lacks the DMIC routes.** The DT's `qcom,audio-routing` has
+  `TX DMICn <- Digital Micn`, `VA DMICn <- Digital Micn` and
+  `Digital Micn <- VA MIC BIAS` (n = 0..5; `qcom,wcd-disabled`, so digital mics
+  only), but the card that `pmos-audio-card.sh` forces up has none of them:
+  the "Digital Mic" widgets on lpass-cdc have no paths. So DAPM never powers
+  TX DMIC -> DEC -> TX_AIF1, the codec DMA delivers nothing, and every capture
+  ends in `graph_read` -131 ("Captured 0 frames"). No error appears in the
+  kernel log. [`kernel/pa2q-dmic-routes`](kernel/pa2q-dmic-routes) is a
+  20-line module that adds the 18 routes to the running card
+  (`snd_soc_dapm_add_routes`); see its `build.sh`.
+- **A second vendor process captures nothing while agmplay plays.**
+  `libagmclient` runs AGM in-process, so each tool has its own stack on the
+  one DSP channel. [`device/pa2q-mic-shim.c`](device/pa2q-mic-shim.c),
+  LD_PRELOADed into the bridge's agmplay from `/opt/adroot/pa2q-mic-shim.so`,
+  records from a thread inside that process instead. It makes the vendor
+  `agmcap`'s calls (read from its disassembly): `CODEC_DMA-LPAIF_RXTX-TX-3`,
+  DEVICETX HANDSETMIC `0xA3000004`, STREAMTX PCM_RECORD `0xB1000001`,
+  instance 1, AGM PCM 101, 48 kHz mono S16.
+- [`device/50-pa2q-mic.conf`](device/50-pa2q-mic.conf): the "Microphone"
+  source is a `pipe-tunnel` reading `/run/pa2q-mic.fifo`. The bridge
+  bind-mounts that FIFO to `/opt/adroot/tmp/pa2q-mic.fifo`.
+- **On demand:** pipe-tunnel reads its FIFO only while the source runs. The
+  shim keeps the idle pipe full of silence and starts the DSP capture when
+  the fill level drops. When the pipe stays full for 0.5 s (the app stopped),
+  it stops the capture and the mic bias turns off. Its log is
+  `/opt/adroot/tmp/pa2q-mic.log`.
+- The bridge, after the card is up: `insmod
+  /usr/local/lib/pa2q/pa2q_dmic_routes.ko`, then the handset-mic route from
+  `mixer_paths.xml` (`TX DMIC MUX0` = DMIC1, `TX_AIF1_CAP Mixer DEC0` on,
+  `TX_DEC0 Volume` 84 = 0 dB). The other mics: DMIC3 (DEC1) and DMIC5 (DEC2).
+- No echo cancellation in the DSP (plain PCM_RECORD). Telegram and browsers
+  run WebRTC's own AEC.
+- Installed and tested 2026-12-12: with the speaker playing a 1 kHz tone
+  (-12 dBFS, sink volume 0.85) the handset mic records it at RMS ~400
+  (about -38 dBFS); at rest the floor is RMS 5. Two launch bugs on the way:
+  the chroot's toybox `env` segfaults, so the bridge sets `LD_PRELOAD`
+  through `/system/bin/sh -c`; and `get_device_media_config()` zeroes its
+  config struct before copying the interface name in, so the name argument
+  must not point into that struct.
+
 ### HDMI / USB-C docks - picture works (2026-11-08)
 
 The kernel side always worked (alt mode via max77775, link training, HPD).
@@ -284,7 +392,521 @@ KBUILD_EXTRA_SYMBOLS=$PWD/out-698ns/net/bluetooth/Module.symvers modules` in
 
 ---
 
-## Display + GPU — how Plasma runs today
+## Power - profiles, idle draw, torch (2026-12-13)
+
+Battery draw went from ~1.34 A (screen off, 65 C, "4.9 h left") to ~130 mA
+(37 C, ~30 h) in one night. The steps, in order of size:
+
+- **qms spun a core at 100%** (since the licence chain, 2026-12-12): its
+  first Android wake lock asks binder's service manager, which waits for the
+  property `servicemanager.ready`; there's no property service in the
+  chroot and bionic's wait returns at once. `pa2q-qms-wakelock-shim.so`
+  makes that wait sleep (1 s rounds). Letting the thread through instead
+  (no-op wake locks) makes qms open `/dev/binder` as uid 1001 and abort.
+- **The SoC's post-boot tuning never ran.** Android's init runs
+  `init.kernel.post_boot-sun_default_6_2.sh` after boot; Arch didn't, so the
+  kernel's boot defaults stayed: `qcom_lpm` `sleep_disabled=1` (cores never
+  power-collapse: 0% in the deep idle state, 88% after) and `walt`
+  `sched_boost=1`. [`device/pa2q-postboot`](device/pa2q-postboot)
+  (`pa2q-postboot.service`) applies the script's values unchanged (core_ctl,
+  WALT, walt governor, bus/LLCC/DDR monitors), minus its Android-only parts.
+  313 -> 195 mA.
+- **Wi-Fi power save** was off (Omarchy's `omarchy-wifi-powersave.conf`, for
+  laptops): `pa2q-wifi-powersave.conf` turns it back on. 195 -> 126 mA;
+  gateway pings 20-55 ms.
+- **Wi-Fi firmware log stream:** the firmware sent its debug log to the host
+  for Android's `cnss_diag`; with no listener every message failed and logged
+  "send msg to cld80211 fails" (~20 lines/s, 81k a boot).
+  [`device/pa2q-wlan-ini`](device/pa2q-wlan-ini) replaces the
+  `/lib/firmware/.../WCNSS_qcom_cfg.ini` link with a copy plus
+  `gEnablefwlog=0`. The driver's own log forwarding (app ids 28 and 17,
+  ~5 lines/s) is still there.
+- `pa2q-gamepad-desktop` scanned every process once a second even with no
+  pad; now only while a pad is connected. ModemManager runs without `--debug`.
+
+**Power profiles:** Omarchy's `omarchy-power-profiles-daemon` (its cpufreq
+driver handles this SoC's `scmi` policies): power-saver caps both clusters at
+60% (2.23 / 2.65 GHz), balanced and performance are uncapped (the same here).
+The quick-settings Battery saver tile and Omarchy's menu use it. Its driver
+puts every policy on `schedutil`; [`device/pa2q-ppd-walt-shim.c`](device/pa2q-ppd-walt-shim.c)
+(drop-in `power-profiles-daemon.service.d/50-pa2q-walt.conf`) turns those
+writes into `walt`, Qualcomm's governor that Android uses. Who writes what:
+`scaling_max_freq` is the profiles'; `pmos-thermald` caps through
+msm_performance's `cpu_max_freq`, a QoS request of its own (the kernel takes
+the lower; "no limit" there is 2147483647, **0 caps at the minimum**);
+`pa2q-clockd` touches CPU limits only while a game runs and puts them back.
+`pa2q-sim.service` and ModemManager have `DefaultDependencies=no`: as
+ordinary units multi-user.target waited ~70 s for the SIM, and the daemon
+started after Omarchy's login step had given up on it.
+
+Known: UPower says "on AC" on battery. Samsung's internal charger ICs
+(`sec-direct-charger`, `max77775-charger`: type Unknown, always online) look
+like line power to it, and it reads the scope only from sysfs, which they
+lack (a udev `POWER_SUPPLY_SCOPE` does nothing). Omarchy then keeps one
+profile choice (its "ac" one) instead of one per source.
+
+**Torch:** [`device/pa2q-torch`](device/pa2q-torch) `on|off|toggle|status`.
+Samsung's `/sys/class/camera/flash/rear_flash` (what Android's torch tile
+uses) does nothing here: its camera flash controller isn't set up
+("g_flash_ctrl handle is NULL"). So the LED class directly: `led:torch_2`
+and `led:torch_3` to 250 mA, then `led:switch_2` to 1, because Qualcomm's
+flash driver lights channels only through a switch LED. The driver runs the
+four channels as one symmetric group and spreads the total over the switch's
+mask (0xf): 125 mA each, 500 mA in all, as Samsung's.
+
+The double press: [`device/pa2q-omamobile-keys`](device/pa2q-omamobile-keys)
+is installed as `/usr/local/bin/omamobile-keys`, ahead of the packaged one in
+Hyprland's PATH (phone.lua's binds run it by name). Everything but the power
+key goes straight through. A short press's release waits until 450 ms after
+its key-down before omamobile-keys acts on it, so a single press locks up to
+~0.35 s later. A second press in that time cancels it and runs `pa2q-torch
+toggle`, so a double press doesn't lock or touch the screen. The first press's
+long-press timer is disarmed at its release. `79-pa2q-torch.rules` lets group
+video write the three LEDs. The earlier evdev daemon (`pa2q-torch.service`)
+is gone: two places deciding "double" could disagree.
+
+**Panel:** dark, it really is off: omamobile-keys disables DPMS (DSI-1
+`dpms` Off, connector disabled) and the backlight reports `bl_power` 4, at
+~112 mA for the whole phone idle. Lit, nothing adapts: Hyprland runs
+`1080x2340@120` all the time (`~/.config/hypr/monitors.lua`). The connector
+has no `vrr_capable`, only Qualcomm's own AVR/qsync properties
+(`avr_step_state`, `autorefresh`) that Android's composer drives, and the
+LTPO low rates (80/60/48/30/24/10 Hz) are modes at 1440x3120 only (1080x2340
+has 120 and 60).
+
+---
+
+## Desktop - omamobile (Omarchy + Hyprland), since 2026-12-12
+
+Plasma and Steam are gone (full rootfs backup first:
+`/var/backups/pre-omamobile-20261212.tar.zst`, plus
+`backups/2026-12-12-arch/` on the PC). The phone runs
+[omamobile](https://github.com/derekross/omamobile): Omarchy 4.5 with
+Hyprland and the omamobile-shell, set up on this existing Arch install the
+way omamobile's `tools/r8q-install` does it, by `device/omamobile-pa2q-setup
+USER`. Everything it replaces goes to `/var/backups/pa2q-omamobile-setup/`.
+
+- **Repos:** `[omamobile]` and `[omarchy]` before `[core]`, keys locally
+  signed. Hyprland comes from neither: both builds needed the old
+  `libhyprgraphics.so=6`. The phone runs omamobile's own Hyprland PKGBUILD
+  rebuilt on the phone at 0.57.2 (`hyprland 0.57.2-4.1`, all six patches
+  apply cleanly; Arch's `0.57.2-4` stays in the pacman cache). Its DPMS-retry
+  patch is what makes the power key fast: with stock Hyprland the DPMS-off
+  commit was refused while the lock screen was drawing, and the panel stayed
+  lit 3.7 s; now it is off 1 s after the press.
+- **Display:** DSI-1 at 1080x2340@120 (FHD+, a native panel mode), scale 2.25
+  (`~/.config/hypr/monitors.lua`). Same one-compositor rule as before:
+  never change mode, scale or rotation at runtime.
+- **Hostname:** `ELITa` (since 2026-12-12; was `samsung-pa2q`). Reachable
+  over Wi-Fi, or over the USB link at 172.16.42.1.
+- **SSH:** sshd listens on USB and Wi-Fi with no firewall, so keys only
+  (`00-pa2q-no-passwords.conf`, installed by `omamobile-pa2q-setup`; before
+  2026-12-12 Arch accepted passwords).
+- **GPU:** the KWin variables (zink on KGSL turnip via kmsro) in
+  `~/.config/uwsm/env.d/50-pa2q-gpu`.
+- **Login:** SDDM autologin into `omarchy.desktop`, no greeter. PIN lock pad (`~/.config/omamobile/credential` =
+  `pin`, toggle `lock-keypad`). Lock-on-start is not enabled.
+- **Boot logo:** the kernel draws it. `splashcon` in boot_a now puts the
+  Omarchy logo (800 px wide, on `#1a1b26`, portrait) into the bootloader's
+  splash buffer instead of the kernel log, and msm_drm keeps scanning that
+  buffer out until Hyprland's first frame (see "`splashcon`: the logo build"
+  below). Nothing else may draw in between, so Plymouth's boot splash is
+  masked and `pa2q-bootlog` is disabled. Plymouth (omarchy theme) still shows
+  the logo on reboot and power-off: plymouthd gets a faked `splash` command
+  line, `--graphical-boot` and `plymouth.force-scale=1`, because the boot
+  image's command line has `nosplash` and `console=null`. The vendor_boot
+  ramdisk's `init_2nd.sh` renames `/usr/bin/plymouthd` to
+  `plymouthd.disabled` on every boot (an old guard from when Plymouth held the
+  panel with no way in), so the units run a copy at
+  `/usr/local/lib/pa2q/plymouthd`, refreshed by
+  `/etc/pacman.d/hooks/90-pa2q-plymouthd.hook`.
+- **Omarchy migrations:** `omarchy-provision-user --first-install` marks all
+  ~218 shipped migrations as applied in its last step. Its first run here
+  stopped on a missing `mise`, so the shell later reported ~206 pending
+  migrations (all upgrades for older installs). The setup script now marks
+  them, and `finalize-user`, itself.
+- **Packages Omarchy expects but an existing-Arch install skips** (they come
+  from `/usr/share/omarchy/install/omarchy-base.packages`, not dependencies):
+  `socat` (without it every `omarchy-shell` call failed with "not
+  responding": no volume popup, lock checks timing out and slowing the power
+  key), `qt6-imageformats` and `imagemagick` (WebP wallpapers), `mise`,
+  `wl-clipboard`, `grim`/`slurp`, `starship`/`zoxide` and the rest of the
+  CLI set. Left out on purpose: Docker, LibreOffice, printing, `ufw`,
+  `fcitx5` (would compete with squeekboard), `wireless-regdb` (conflicts
+  with the regulatory.db the Wi-Fi setup installs).
+- **Brightness:** two backlight devices; Samsung's virtual lcd `panel` has
+  max 0 and sorts first. `/usr/share/omarchy-platform/displays.conf` skips it
+  for Omarchy, and `device/brightnessctl-wrapper` (as
+  `/usr/local/bin/brightnessctl`) points device-less calls, such as the
+  quick-settings slider's `--class=backlight`, at `panel0-backlight`.
+- **Home swipe:** omamobile sent any swipe over 120 px to recent apps, and a
+  thumb swipe here is 230-520 px, so nothing went home.
+  `device/omamobile-swipe-patch` (re-applied after every omamobile-shell
+  upgrade by `device/90-pa2q-omamobile-swipe.hook`): release goes home;
+  pausing, or a slide past 400 px (~40% of the screen), opens recents.
+- **Sound:** Android rewrote `system_a` inside super as ext4 (same offset),
+  so `pmos-adroot.sh`'s `mount -t erofs` failed and the vendor audio root
+  never came up. It now mounts erofs or ext4 (`ro,noload`).
+  `device/lpdump.py` dumps super's partition layout to check offsets.
+- **USB network:** dnsmasq on usb0 now offers .2-.9 with leases kept in memory
+  (`device/pa2q-usbnet-10-dhcp-range.conf`): the PC's gadget MAC changes
+  every boot and the single saved lease blocked it for an hour.
+- **Browser and agents:** Brave Origin (same version as the PC) with the PC
+  profile copied and its "Brave Safe Storage" key moved from KWallet to the
+  phone's gnome-keyring, so logins carry over; it is Omarchy's default
+  browser, which the web apps (Google Messages, YouTube) use.
+  Claude Code from `[omarchy]` with the PC's login, set as the default agent.
+  opencode talks to a model self-hosted on the PC over HTTPS (its Caddy
+  internal CA trusted on the phone, `NODE_EXTRA_CA_CERTS` in uwsm env).
+  **Rendering (2026-12-13):** with Chromium's defaults on this GPU, pages
+  drew with missing or smeared text (GPU rasterization's glyph cache); with
+  text on the CPU, ANGLE on desktop GL (through zink) dropped layer
+  backgrounds and ANGLE on Vulkan left magenta blocks. ANGLE on GLES draws
+  everything: `~/.config/brave-origin-flags.conf`
+  ([`device/brave-origin-flags.conf`](device/brave-origin-flags.conf)) has
+  `--disable-gpu-rasterization --use-angle=gles-egl`. Checked on YouTube
+  (header, filter chips, titles, side menu).
+- **Discord Phoenix:** not possible here. Discord ships no ARM64 Linux build
+  (its download API returns x64 for `arch=arm64`), and Phoenix is a switch
+  inside that app. The Discord web app in Brave was unusable on the phone, so
+  Discord is **Dissent** (`so.libdb.dissent` from Flathub, GTK4/libadwaita,
+  fits the screen); the web app's launcher is kept in
+  `~/.local/share/pa2q-hidden-apps/`. Its login is a Secret Service item
+  (service `so.libdb.dissent.secrets`, username `account`) that go-keyring
+  always puts in the **login** collection, not Omarchy's passwordless
+  default one; SDDM autologin can't unlock that collection, so after a boot
+  Dissent asks for the login keyring's password once. The PC's token went in
+  with `secret-tool store --collection=/org/freedesktop/secrets/collection/login`
+  (stdin, never on a command line).
+- **Chat apps in the background:** Telegram and Dissent start hidden at login
+  (`device/autostart-chat.lua`, appended to `~/.config/hypr/autostart.lua`)
+  and stay connected with their window closed; the launcher shows them
+  again. omamobile's bar has no tray, so nothing owned
+  `org.kde.StatusNotifierWatcher` and Telegram quit on close;
+  [`device/pa2q-sni-watcher`](device/pa2q-sni-watcher) (systemd user unit +
+  D-Bus activation) owns it with no visible tray. Dissent runs as a
+  GApplication service (`--gapplication-service`) and holds itself while
+  logged in; its own "Start on Login" needs the Background portal, which only
+  GNOME's portal backend provides.
+- **Flatpak GPU:** Flathub's Mesa has no KGSL Turnip and the sandbox has no
+  `/dev/kgsl-3d0`, so Dissent first rendered on lavapipe (CPU) and was slow.
+  Setup copies the host's KGSL Turnip and the two SPIRV-Tools libraries it
+  needs (everything else is in the GNOME 51 runtime) to `/opt/pa2q-vk`, with
+  an `$ORIGIN` rpath and its own ICD JSON, and gives Dissent `devices=all`,
+  that folder read-only and the same `VK_*`/`TU_*` variables as host apps
+  (`flatpak override`, `/var/lib/flatpak/overrides/so.libdb.dissent`). Rerun
+  setup after rebuilding Turnip; other Flatpak apps need the same override.
+- **Telegram:** `telegram-desktop` from ALARM. 7.4.1-2 was built against
+  libjxl 0.12 while the repo ships 0.13, so it wouldn't start; setup copies
+  the 0.12 libraries from pacman's cache (signature checked) to
+  `/usr/local/lib/pa2q-compat` (`/etc/ld.so.conf.d/pa2q-compat.conf`). Drop
+  both once ALARM rebuilds telegram-desktop.
+- **Keyboard:** squeekboard with omamobile's layouts plus a 1-0 row the same
+  height as the letter keys (US and Russian; `device/squeekboard-numrow`
+  writes the user's own copies, so omamobile updates to those two layouts
+  don't reach them), and 1.4x taller in portrait
+  (`sm.puri.Squeekboard scale-in-vertical-screen-orientation`).
+- **Not done yet:** the call mic and ringing (see Telephony below), cameras.
+- **Settings app (2026-12-12):** a local build, `omamobile-settings
+  0.1.4-1.1`, adds Wi-Fi, Bluetooth, Mobile network, Sound,
+  Notifications, Appearance, Battery, Storage, Keyboard and language,
+  Date and time, Security and System pages to upstream's Display and About.
+  The change is `device/omamobile-settings-pa2q.patch`, against
+  derekross/omamobile e698a36 (`packages/omamobile-settings`). Build it on
+  the phone as the desktop user with `makepkg` (about a minute, tests
+  included), then `pacman -U` the package.
+  - Each page has a bash backend in `/usr/lib/omamobile-settings/backends`.
+    Free text such as a Wi-Fi password or a PIN reaches the backend on
+    stdin, never on a command line. A new secured Wi-Fi network is added
+    through NetworkManager's D-Bus API.
+  - What this phone declares, in `device/omamobile/` (installed by
+    `omamobile-pa2q-setup` into `/usr/share/omamobile/`):
+    - `charge-limit.conf`: the charge limit writes Samsung's
+      `batt_full_capacity` (Android's "Protect battery"; 0 means no
+      limit). `omamobile-charge-limit-apply.service` reapplies the saved
+      value at boot.
+    - `boot-ok.conf`: Restart and Power off are refused until
+      `/run/pmos-boot-ok` exists, so the boot counter never sees an
+      unfinished boot.
+    - `other-os.conf`: "Restart into Android" runs
+      `pkexec boot-switch android`, the same action as the desktop icon.
+  - Testing backends over SSH: run them through the user's systemd
+    manager (`systemd-run --machine=etonedemid@.host --user --pipe --wait`).
+    polkit counts that as the active session. `sudo -u` from an SSH shell
+    is not, so NetworkManager and timedated changes get refused.
+- **Modem (in progress):** EFS read-only backup in
+  `backups/2026-12-12-efs/` on the PC (modemst1/2, fsg, fsc; rmtfs serves
+  copies in `/var/lib/rmtfs`, never the partitions). This rmtfs build only
+  knows `*-mpss-pas` / `*-mss-pil` remoteproc names, so `-s` exited ("Failed
+  to get rprocfd") before the modem was ever started; `vendor-up.sh` now runs
+  it without `-s` and starts `4080000.remoteproc-mss` through sysfs: the modem
+  comes up with ~73 QMI services (DMS, NAS, WDS, UIM...). ModemManager finds
+  it (`qcom-soc` plugin) but drops it: "Failed to find a net port", because
+  data goes through IPA and `rmnet_ipa0` only exists once `ipanetm` (IPA late
+  init) is loaded. `ipanetm` loaded after the modem is up hits a BUG() in
+  `ipa3_q6_clnt_svc_arrive` (panic); for the order that works see "Arch,
+  2026-12-12" below. ModemManager runs with `--debug` for now
+  (`/etc/systemd/system/ModemManager.service.d/90-pa2q-debug.conf`).
+- **Android's bring-up (captured 2026-12-12)**, Evolution X GSI on the stock
+  6.6.77 kernel, LTE data working (logs in `backups/2026-12-12-android-lte/`
+  on the PC; the boot start came from a temporary KernelSU post-fs-data script
+  that copied `dmesg` and `/proc/sec_log` at ~8 s, because both rings wrap by
+  then):
+  - 3.19 s: `ipam` probes, and **loads the IPA firmware itself**:
+    `request_firmware("ipa_fws.mdt")` (DT `firmware-names = "ipa_fws"`,
+    `pas-ids = 0xf`) → `qcom_mdt_load` into `ipa_fw_region` → PAS auth.
+    3.22 s "IPA FW loaded successfully", "IPA driver initialization was
+    successful", then `ipanetm`'s `rmnet_ipa` finishes. Android's
+    `firmware_class.path` is `/vendor/firmware_mnt/image` = **apnhlos_a**
+    (sda22, vfat), which holds `ipa_fws.mdt` + `.b00`-`.b04`.
+  - 3.6 s / 8.6 s: `ipacm` (holds `/dev/ipa`; it does not trigger the load).
+  - 8.5 s: pd-mapper, pm-service, rmt_storage, tftp_server; 8.73 s pm-service
+    powers the modem (IPA gets BEFORE_POWERUP), 10.19 s modem up, rmt_storage
+    serves modem_fs1/fs2/fsg (and writes fs1), 10.53 s
+    `QMI_IPA_INIT_MODEM_DRIVER_REQ`, 10.56 s response: handshake done.
+  - The modem writes `server_check.txt` over TFTP each boot.
+- **Arch, 2026-12-12 (after the capture):** IPA firmware was never the
+  problem: Arch loads `ipa_fws` at ~17 s like Android. What it took, in order:
+  - **rmtfs must outlive boot:** started in the background from
+    `vendor-up.sh`, it died with `pa2q-wifi.service`'s cgroup at ~32 s. Now
+    its own unit, `pa2q-rmtfs.service`.
+  - **`ipanetm` before the modem's first start** (`vendor-up.sh modem`), as
+    on Android: IPA sees the power-up and `QMI_IPA_INIT_MODEM_DRIVER` gets its
+    response; `rmnet_ipa0` appears. Never test this with a modem stop/start:
+    a restarted modem stalled ("DOG detects stalled initialization") twice.
+    The old panic after that crash was a failed recovery: `modem.mdt` was
+    only findable while `firmware_class.path` pointed at `modem-only/`. The
+    modem files are now linked into `/lib/firmware`; a later modem crash
+    recovered on its own (`remoteproc1: recovering`, no panic).
+  - **TFTP server:** the modem reads its RF calibration and carrier config
+    over TFTP while it starts (`/readonly/firmware/image/modem_pr/mcfg/...`,
+    `modem_pr/so/rffe_*.mbn`, `modem_oem/qdsp6_oemsw.mbn`, from the modem_a
+    partition). Without them it boots in **`offline`** for good and MM's
+    enable fails ("Invalid transition"). `tqftpserv` is built on the phone
+    from linux-msm/tqftpserv with
+    [`device/tqftpserv-qrtr-node.patch`](device/tqftpserv-qrtr-node.patch):
+    this kernel's QRTR name service drops announcements whose node field is
+    0, which is what libqrtr's `qrtr_publish()` sends from an unbound socket
+    (rmtfs only works because it binds port 14). Unit
+    `pa2q-tqftpserv.service`. With the files served, the modem boots `online`.
+  - **ModemManager:** `78-pa2q-mm-rmnet-ipa.rules` tags `rmnet_ipa0` (a
+    virtual netdev, so the stock `DRIVERS=="ipa"` rule never matches);
+    `ModemManager.service.d/50-pa2q-modem.conf` waits for the modem
+    (`vendor-up.sh mm-wait`; probed alone first, `rmnet_ipa0` is dropped for
+    good) and preloads [`device/pa2q-mm-ipa-shim.c`](device/pa2q-mm-ipa-shim.c),
+    which reports driver `ipa` for `rmnet_ipa*` (data endpoint: embedded,
+    interface 1) and answers MM's upstream-IPA sysfs reads
+    `device/modem/{tx,rx}_endpoint_id` from rmnet_ipa3's
+    `RMNET_IOCTL_GET_EP_PAIR` (consumer pipe 2, producer 24; MM's unit allows
+    no AF_INET socket, so it uses netlink). MM then opens the DPM port, WDA
+    answers, and the modem object is created (Android's RIL logs: ep_type 4,
+    EPID 1, QMAPv5 aggregation, `rmnet_data*` on `rmnet_ipa0`). The shim
+    also keeps `rmnet_ipa0` up and works around a ModemManager bug; see
+    "Mobile data" below.
+  - **SIM provisioning:** with the modem online the USIM shows `detected`
+    but no primary GW session; MM started then fails the modem for good
+    (`sim-missing`, "GW primary session index unknown"). On Android the RIL
+    activates it. Here `pa2q-sim.service` (`vendor-up.sh sim`, ModemManager
+    starts after it) does, once the licence chain below runs: `qmicli
+    --uim-change-provisioning-session=...` with the card's own USIM AID.
+  - **Licences (fixed 2026-12-12):** seconds after provisioning the modem
+    used to crash, and again after every recovery (online mode and the
+    session survive it): `rtsar_framework.c:3534: Smart Transmit License
+    Check Failure Code (1, 1, 1)`. The licences are in TrustZone's PFM, whose
+    store (persist `data/pfm/licenses/store_*`) is **rollback-protected by
+    RPMB**: every QWES call made TZ read RPMB through qseecomd's RPMB
+    listener, which had no device, and failed with error 20
+    (`qwes_cli listfids` too). The licence chain, each daemon a unit in the
+    vendor chroot with `PrivateMounts=yes`, in Android's order:
+    `pa2q-timed` (time_daemon, `@time_genoff`; seeds the `ats_*` offsets) ->
+    `pa2q-qseecomd` (listeners, **read-only RPMB**) -> `pa2q-ssgtzd`
+    (QWES/sec_channel, the modem's MinkModemOpener; init sockets from
+    `device/pa2q-ssgtzd-run`) -> `pa2q-qwesd` -> `pa2q-qms`, then
+    `pa2q-sim`. Each `vendor-up.sh` case waits for the chroot and the
+    previous daemon. With it: `listfids` lists 8 feature IDs, qwesd logs
+    "Secure check license success", and after a cold boot the modem stays
+    online and registers on LTE with no licence crash (soaked 5 min).
+  - **Read-only RPMB:** qseecomd's namespace alone gets the RPMB well-known
+    LU (`/dev/bsg/0:0:0:49476` bound at `/dev/0:0:0:49476`) and the UFS bsg
+    node (`ufs-bsg0`, mknod'd there: the kernel has it, `/dev` doesn't;
+    librpmb fails without it), `/dev/block/bootdevice` points at
+    `1d84000.ufshc` so librpmb picks UFS, and
+    [`device/pa2q-rpmb-ro-shim.c`](device/pa2q-rpmb-ro-shim.c) is preloaded:
+    RPMB counter/data/config reads and UFS query reads pass; RPMB key
+    programming, data write, result read and config write frames and UFS
+    query writes (descriptor, attribute, flags) fail with EPERM before the
+    ioctl; anything it can't identify latches it (every later SG_IO
+    refused); block devices only open read-only. Log:
+    `/run/pa2q-rpmb/shim.log`. It has a self-test against `/dev/null`
+    (`PA2Q_RPMB_SELFTEST=1`); build line in its header, installed as
+    `/opt/adroot/pa2q-rpmb-ro-shim.so` (qseecomd won't start without it). Seen so far: only data reads (type 0x0004) and
+    3 descriptor reads, plus, once, 32 refused data writes to block 1560 (TZ's
+    own area, not PFM's ~36182-37465) when qseecomd was restarted mid-boot.
+    The RPMB write counter ([`device/pa2q-rpmb-read.py`](device/pa2q-rpmb-read.py) `counter`, read-only
+    SG_IO) goes up ~9 per boot with nothing passing the shim: the boot
+    firmware's own records (low blocks 16-1550), not this. Backups taken
+    before RPMB was exposed: `backups/2026-12-12-pre-rpmb/` (persist, EFS,
+    modemst, qweslicstore, storsec, ssd, ... images, the licence files, the
+    16 MiB RPMB data and the counter, 19411; `SHA256SUMS`). No backup can
+    wind the RPMB counter back.
+  - **Restarting the modem:** never write the remoteproc debugfs `crash`
+    file (`echo 2 > .../remoteproc1/crash` reset the whole phone);
+    `qmicli --dms-set-operating-mode=reset` is accepted and does nothing.
+    To load the RF configs, reboot with `/etc/pa2q-modem-online`.
+  - **Opt-in:** `touch /etc/pa2q-modem-online` links the RF configs and
+    enables the chain and `pa2q-sim`; without it the modem stays offline (RF
+    off, stable, Wi-Fi fine).
+  - **Mobile data (works since 2026-12-13).** Tuenti's APN is `tuenti.web`
+    (user and password `internet`, from the modem's stored profile 1);
+    NetworkManager connection `Tuenti`, autoconnect on. Wi-Fi stays the
+    default route (metric 600, LTE 800). IPv4 only (IPv6: CallFailed, the
+    APN's). After a reboot: ping and a 5 MB download (~46 Mbit/s) over
+    `qmapmux0.0` with nothing done by hand. No IPACM and no netmgrd.
+    - **Link:** `rmnet_core` (vendor module, `pa2q-rmnet.conf` in
+      modules-load.d) gives MM its `rmnet` link type. MM adds `qmapmux0.N`
+      on `rmnet_ipa0` and waits for it as the bearer's link port, which it
+      recognises by a sysfs `lower_<dev>` entry. Qualcomm's rmnet_core makes
+      none, so `pa2q-mm-ipa-shim.so` adds `lower_rmnet_ipa0` to qmapmux*
+      directories (GIO reads them with opendir/readdir64 and statx()es each
+      entry; realpath resolves it), and `78-pa2q-mm-rmnet-ipa.rules` tags
+      `qmapmux*` like `rmnet_ipa0` so MM's filter lets it in ("virtual
+      device" otherwise).
+    - **IPA pipes:** [`device/pa2q-ipa.c`](device/pa2q-ipa.c) does
+      netmgrd's part, with the values from the vendor's `netmgr_config.xml`
+      (listitem "pakala" = SM8750) and the v2 ioctl structs from Qualcomm's
+      uapi `msm_rmnet.h` (SM8650 kernel source):
+      - `pa2q-ipa init` (`pa2q-ipa.service`, once per boot, after
+        `pa2q-sim`, before ModemManager): hardware GRO on, then egress v2 (3
+        pipes) and ingress v2 (4 pipes). Without it every uplink packet is
+        dropped ("pipe is not valid"). The coalescing ingress pipe fails
+        (status 1); the default WAN pipe is enough.
+      - `pa2q-ipa link IFNAME` (`80-pa2q-qmapmux.rules`, when MM creates a
+        link): ADD_MUX_CHANNEL, plus Qualcomm rmnet flags 0x31
+        (deaggregation, coalescing, QMAPv5 downlink checksum header), set on
+        the port (`rmnet_ipa0`).
+      - **No uplink checksum header** (flag 0x40). The uplink pipe takes
+        plain QMAP (`IPA_ENDP_INIT_HDR_2=0x200044`: 4-byte header, checksum
+        offload off). With the v5 checksum header in front, IPA misreads
+        every uplink packet, matches none of the modem's uplink rules, and
+        routes it back to the AP's LAN pipe, where it is dropped. That looked
+        like "uplink works, downlink doesn't": `hw_tx` counted every packet,
+        and `lan_rx_excp[NONE]` in `/sys/kernel/debug/ipa/stats` rose by one
+        for each, which I first took for replies. They were the uplink
+        packets themselves (one LAN exception per TX packet, router
+        solicitations included).
+      - **Careful:** Qualcomm's `rmnet_changelink()` reads `IFLA_LINK`
+        without checking for it. A flags change without one is a NULL
+        dereference: the phone crashed and rebooted once (2026-12-13).
+        pa2q-ipa sends it.
+    - **`rmnet_ipa0` opens once per boot.** A second `ipa3_wwan_open()`
+      hits the BUG in `napi_enable()` (closing leaves NAPI enabled), a
+      kernel panic and reboot (twice on 2026-12-13). ModemManager sets its
+      data interface down and up when it sets up the data format, on the
+      first connect after a ModemManager restart. So `pa2q-mm-ipa-shim.so`
+      turns a netlink "set `rmnet_ipa0` down" into "set up" while it is up
+      (logged "pa2q: kept rmnet_ipa0 up"). MM's unit allows no AF_INET
+      socket, so the check uses netlink. Never take `rmnet_ipa0` down by
+      hand.
+    - **ModemManager 1.24.2 bug:** `mm-netlink.c` `transaction_complete()`
+      removes the transaction from its hash table, which frees it, then
+      calls `tr->completion_fn` from the freed memory. MM segfaulted (pc
+      0x30) right after "bringing main interface rmnet_ipa0 up" on some
+      reconnects; the restarted MM then hit the panic above. The shim
+      delays frees of 40-byte slices (`sizeof (Transaction)`) by 32, which
+      keeps that read valid. Four connect cycles in a row passed after that.
+    - Not needed: IPACM (it ran in the chroot, with a libbinder preload and
+      a stub for its offload HAL registration, and sent the modem downlink
+      filter rules; data didn't depend on it), and keeping a DPM client
+      open (MM opens the port and releases the client at once; that's
+      enough).
+    - Not done: modem restart (SSR) recovery. The pipes would need
+      `pa2q-ipa init` again.
+- **Telephony (2026-12-13):** omamobile's `omatel` stack (Phone, Messages,
+  `omatel-agent`) on ModemManager.
+  - **Calls work on LTE through CS fallback**, as on an Android ROM without
+    VoLTE: the modem is attached for circuit-switched service on LTE
+    (`qmicli --nas-get-serving-system`: CS and PS attached) and drops to 3G
+    for the call. The "Voice support: no" in `--nas-get-system-info` only
+    means the network carries no voice on LTE itself. Tested with an
+    incoming call: ringing-in, accepted, active in MM, the caller heard in
+    the earpiece. Outgoing calls not tested yet.
+  - **VoLTE is not possible here.** IMS lives in Samsung's Android IMS
+    stack; the modem's QRTR services show only "IMS QMI Priv service" (77),
+    no IMSA (`qmicli --imsa-*` fails with "Internal").
+  - **SMS:** receiving works (a 2FA code arrived in Messages), but the stored
+    sender was empty. Sending not tested.
+  - **Contacts:** a Google Contacts vCard export, imported with
+    `omaphone --import FILE.vcf` (a vdir in `~/.local/share/contacts/default/`).
+  - Not done: ringing on an incoming call, the uplink (below), outgoing calls.
+- **Call audio (2026-12-13; the caller hears nothing yet):**
+  `pa2q-call-audio.service` ([`device/pa2q-call-audio`](device/pa2q-call-audio))
+  watches ModemManager's calls. While one is active or held, it stops
+  `pa2q-speaker-bridge` (its agmplay holds the DSP) and runs
+  [`pa2q-callaudio-run`](device/pa2q-callaudio-run), which sets up the
+  call's audio the way Android's audio HAL does: a `PAL_STREAM_VOICE_CALL`
+  stream through the vendor PAL (`libar-pal.so`) in the vendor chroot. The
+  ADSP then connects the modem's voice session to the earpiece and the mic;
+  no call audio passes through Linux. The runner uses a private mount
+  namespace (tmpfs `/data` and `/dev/socket`, a logd listener writing
+  `/run/pa2q-callaudio.log`, a private binderfs with Android's
+  servicemanager and `pa2q-binder-shim`) and preloads
+  [`pa2q-callaudio.c`](device/pa2q-callaudio.c) into a bionic process.
+  Earpiece by default; `speaker` in `/run/pa2q-call-audio/output` (mode
+  0666) switches it, also during a call.
+  - **Stream:** VSID `0x11C05000` (VOICEMMODE1), RX device 2 (handset), TX
+    device 28 (handset mic), 48 kHz mono.
+  - **Samsung's PAL is not Qualcomm's open-source one:** `struct pal_device`
+    is 368 bytes (it already has the SM8850 header's trailing `addressV1`);
+    with the SM8750 header's 348 bytes, PAL reads the second device from the
+    wrong place ("Invalid num channels"). Device IDs are one higher than in
+    the open-source enum (NONE 1, HANDSET 2, SPEAKER 3, IN_HANDSET_MIC 28,
+    IN_TELEPHONY_RX 45), read from the library's name tables.
+  - **Works:** the downlink, heard in the earpiece in a real call.
+  - **Not yet: the uplink.** The other side hears nothing. What is known:
+    - The mics work. A PAL deep-buffer capture of device 28 picks up a tone
+      played on the speaker (RMS ~400, against ~3 in silence), and during
+      the call the kernel log shows DMIC1/3/5, their decimators and the mic
+      bias powered.
+    - PAL builds the uplink graph Samsung's config gives a handset call with
+      no custom key (`DeviceTX_Handset_Mic`, `DevicePP_Tx_Voice_ECNS`,
+      `StreamTX_Voice_Call_Tx`).
+    - Samsung's HAL never unmutes the call explicitly (it calls
+      `pal_stream_set_mute(…, true)` only while the mic is muted). Its TX
+      master mute and gain (`AudioEffect::SetVoiceTxControl`: module tag
+      `0x0C000202`, param `0x08001036`, through `pal_gef_rw_param`) run in
+      one mode only, and that module isn't in this graph.
+    - Without a call, the in-call uplink capture
+      (`PAL_STREAM_VOICE_CALL_RECORD`, device 45) reads exact zeros. That
+      proves nothing: the voice graph only runs while the modem drives it.
+    - Next: read the in-call uplink level during a real call
+      (`PA2Q_REC=up` in a root-owned `/run/pa2q-call-audio/env` logs it)
+      while the test tone plays, and change settings live.
+  - **Test tools in `pa2q-callaudio.c`:** `PA2Q_REC=mic|up|down` logs a
+    capture stream's level every half second, `PA2Q_TONE` plays a 1 kHz
+    tone, `PA2Q_NOCALL=1` skips the call stream. Commands in
+    `/run/pa2q-callaudio.d/ctl` (write a temporary file and `mv` it there)
+    reach the running stream: `mute`, `vol`, `sp` (`pal_stream_set_param`),
+    `gef` (`pal_gef_rw_param`), `tone`, `rec`. A SIGABRT handler logs a
+    backtrace.
+  - **Careful:** with PAL's info logging on (bit 1 of the exported
+    `pal_log_lvl`, on by default), `ResourceManager::setParameter` looks up
+    an effect's param ID in a name table that lacks Samsung's IDs, and
+    `map::at` aborts the process; `pa2q-callaudio` clears the bit around
+    `gef`. The vendor `pal_gef_rw_param` direction is 1 = write, 0 = read.
+  - The speaker bridge and PAL can't share the DSP: with the bridge's
+    agmplay running, a PAL capture fails.
+- **Cameras (in progress):** [`pa2q-camtest.c`](device/pa2q-camtest.c) loads
+  the vendor camera HAL (Qualcomm CamX, `camera.qcom.so`, HAL3) in the
+  vendor chroot, without Android's camera provider or camera service.
+  [`pa2q-binder-shim.c`](device/pa2q-binder-shim.c) gives it the binder
+  services it looks up (a private binderfs, Android's servicemanager; the
+  shim answers the property and SELinux calls). The CDSP has to run
+  (`remoteproc2`, firmware from `apnhlos`). The rear camera (0) gets through
+  stream configuration, then crashes in Samsung's phase-detect autofocus
+  library (a null `pGetMetadata` callback); camera 1 aborts with "FORTIFY:
+  fwrite: null FILE*". No frame yet.
+
+## Display + GPU — how Plasma ran (before 2026-12-12)
 
 - **`msm_drm` must load early** (`/etc/modules`, ~14 s): it adopts the
   bootloader's continuous splash (`cont_splash enabled in 1 of 1 display(s)`)

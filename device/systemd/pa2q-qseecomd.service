@@ -1,0 +1,20 @@
+[Unit]
+# The vendor qseecomd: TrustZone's listeners, with read-only RPMB, which TZ's
+# licence store (PFM) needs. Second link of the licence chain that keeps the
+# modem's Smart Transmit licence check from crashing it: pa2q-timed,
+# pa2q-qseecomd, pa2q-ssgtzd, pa2q-qwesd, pa2q-qms (see `vendor-up.sh
+# qseecomd`). Opt-in together with the modem's RF configs:
+# touch /etc/pa2q-modem-online.
+Description=Vendor qseecomd: TrustZone listeners, read-only RPMB (pa2q)
+ConditionPathExists=/etc/pa2q-modem-online
+After=pa2q-audio.service pa2q-timed.service
+Wants=pa2q-timed.service
+
+[Service]
+PrivateMounts=yes
+ExecStart=/usr/local/bin/vendor-up.sh qseecomd
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

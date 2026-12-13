@@ -1,0 +1,75 @@
+#!/bin/bash
+# pa2q: omamobile-keys, plus a double press of power for the torch.
+#
+# Install: /usr/local/bin/omamobile-keys. Hyprland's PATH has /usr/local/bin
+# before /usr/bin, so omamobile's binds (phone.lua: "omamobile-keys
+# power-down", "... power-up" and the volume keys) run this, and everything
+# but the power key goes straight on to the packaged /usr/bin/omamobile-keys.
+#
+# Two power presses whose key-downs are under $double ms apart toggle the
+# torch (pa2q-torch) and do nothing else: no lock, no screen off. So a short
+# press's release waits until $double ms after its key-down before
+# omamobile-keys acts on it (a single press locks up to ~0.35 s later than
+# before), and a second press in that time cancels it. The first press's
+# key-down still reached omamobile-keys (its long-press timer is disarmed at
+# the release, as its own release does). A third quick press starts a new
+# pair. Releases after the window, long presses and chords go through as
+# before.
+set -u
+
+real=/usr/bin/omamobile-keys
+keys="${XDG_RUNTIME_DIR:-/tmp}/omamobile-keys"
+dir="${XDG_RUNTIME_DIR:-/tmp}/pa2q-power"
+double=450
+mkdir -p "$dir"
+
+# Milliseconds; the decimal point of bash's clock follows the locale.
+ms() { local t=${EPOCHREALTIME//[.,]/}; echo $((t / 1000)); }
+
+case "${1:-}" in
+power-down)
+	t=$(ms)
+	exec 9>"$dir/lock"
+	flock 9
+	first=$(cat "$dir/down" 2>/dev/null || echo 0)
+	rm -f "$dir/swallow"
+	if [[ -f $dir/pending ]] && ((t - first < double)); then
+		# The second press of a double: the first's release is still
+		# waiting, and never runs. This press's release is dropped too.
+		rm -f "$dir/pending" "$keys/woke-on-press"
+		echo 0 >"$dir/down"
+		touch "$dir/swallow"
+		exec 9>&-
+		exec pa2q-torch toggle
+	fi
+	echo "$t" >"$dir/down"
+	exec 9>&-
+	exec "$real" power-down
+	;;
+power-up)
+	if [[ -f $dir/swallow ]]; then
+		rm -f "$dir/swallow"
+		exit 0
+	fi
+	down=$(cat "$dir/down" 2>/dev/null || echo 0)
+	wait=$((down + double - $(ms)))
+	if ((wait <= 0)) || [[ -f $keys/long || -f $keys/chord ]]; then
+		exec "$real" power-up
+	fi
+	# Released: omamobile-keys' long-press timer must not find it held.
+	rm -f "$keys/power"
+	echo "$down" >"$dir/pending"
+	(
+		sleep "$((wait / 1000)).$(printf %03d $((wait % 1000)))"
+		{
+			flock 9
+			[[ $(cat "$dir/pending" 2>/dev/null) == "$down" ]] || exit 0
+			rm -f "$dir/pending"
+		} 9>"$dir/lock"
+		exec "$real" power-up
+	) >/dev/null 2>&1 &
+	;;
+*)
+	exec "$real" "$@"
+	;;
+esac

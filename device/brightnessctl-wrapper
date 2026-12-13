@@ -1,0 +1,19 @@
+#!/bin/sh
+# pa2q: /usr/local/bin/brightnessctl. The downstream kernel has two backlight
+# devices: Samsung's virtual lcd "panel" (max_brightness 0) and the real
+# panel0-backlight (0..12750). "panel" sorts first, so brightnessctl with no
+# --device (omamobile's quick-settings slider runs it with --class=backlight)
+# picks the dead one and the slider does nothing. Point those calls at the
+# real device; calls that name a device, or another class, pass through.
+real=/usr/bin/brightnessctl
+dev=panel0-backlight
+[ -e /sys/class/backlight/$dev ] || exec "$real" "$@"
+for a in "$@"; do
+	case $a in
+	-d | -d* | --device | --device=*) exec "$real" "$@" ;;
+	-c | --class) exec "$real" "$@" ;; # class as a separate word: leave it be
+	--class=backlight | -cbacklight) ;;
+	--class=* | -c*) exec "$real" "$@" ;;
+	esac
+done
+exec "$real" --device="$dev" "$@"

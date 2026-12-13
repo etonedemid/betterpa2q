@@ -95,7 +95,7 @@ mount_root() {	# rw|ro
 	fi
 	dev=$BLK/pmOS_root
 	[ -b "$dev" ] || dev=/dev/block/sda60
-	[ -b "$dev" ] || die "pmOS partition not found"
+	[ -b "$dev" ] || die "Arch partition (pmOS_root) not found"
 	LOOP=$(losetup -f) || die "no free loop device"
 	mkdir -p "$MNT"
 	# 4K-logical disk: plain losetup -o gets EIO, see recovery/loopcfg.c
@@ -103,7 +103,7 @@ mount_root() {	# rw|ro
 	if [ "$1" = ro ]; then opts=ro,noload; else opts=rw; fi
 	if ! mount -t ext4 -o "$opts" "$LOOP" "$MNT"; then
 		losetup -d "$LOOP" 2>/dev/null
-		die "cannot mount the pmOS rootfs"
+		die "cannot mount the Arch storage"
 	fi
 	OURS=1
 	trap release_root EXIT
@@ -184,7 +184,7 @@ rollback() {
 		write_verify "$BACKUP/$s.img" "$s" || { ok=0; echo "  FAILED: ${s}_a"; }
 	done
 	sync
-	[ "$ok" = 1 ] && die "pmOS was not installed; Android's boot chain is intact"
+	[ "$ok" = 1 ] && die "Arch was not written; Android's boot chain is intact"
 	die "ROLLBACK FAILED. Do NOT reboot. Backup is in $BACKUP"
 }
 
@@ -249,7 +249,7 @@ cmd_switch() {
 	state=$(chain_state)
 	echo "Boot chain now: $state"
 	case "$state" in
-	pmos) echo "pmOS is already installed" ;;
+	pmos) echo "Arch is already written" ;;
 	android)
 		do_backup
 		sync_return_images
@@ -257,7 +257,7 @@ cmd_switch() {
 		# straight back to Android, see device/bootkey-recovery.initd
 		echo 0 > "$MNT/var/lib/dualboot/bootfails"
 		sync
-		echo "Writing pmOS boot chain:"
+		echo "Writing Arch boot chain:"
 		for s in $SLOTS; do
 			write_verify "$(pmos_img "$s")" "$s" || rollback
 		done
@@ -269,7 +269,7 @@ cmd_switch() {
 	if [ "${1:-}" = --no-reboot ]; then
 		echo "All verified. Reboot when ready."
 	else
-		echo "All verified. Rebooting into postmarketOS ..."
+		echo "All verified. Rebooting into Arch ..."
 		hard_reboot
 	fi
 }
@@ -302,7 +302,7 @@ cmd_install() {
 	mv "$f.new" "$f"
 	sync
 	echo "Installed as $(basename "$f"); the old one is $(basename "$f").prev"
-	echo "Takes effect on the next Boot postmarketOS."
+	echo "Takes effect on the next Boot Arch."
 }
 
 cmd_bootlog() {

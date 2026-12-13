@@ -1,0 +1,6 @@
+# pa2q: ModemManager's data links (rmnet_core links qmapmux0.N on
+# rmnet_ipa0) need rmnet_core's flags for IPA: QMAP deaggregation and the
+# v5 downlink checksum header, and no uplink checksum header, or IPA routes
+# every uplink packet back to the AP (see device/pa2q-ipa.c). MM creates them
+# without flags; set them before it takes the port.
+ACTION=="add", SUBSYSTEM=="net", KERNEL=="qmapmux*", RUN+="/usr/local/bin/pa2q-ipa link %k"

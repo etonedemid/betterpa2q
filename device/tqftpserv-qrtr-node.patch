@@ -1,0 +1,52 @@
+diff --git a/tqftpserv.c b/tqftpserv.c
+index a21778f..0925470 100644
+--- a/tqftpserv.c
++++ b/tqftpserv.c
+@@ -3,6 +3,8 @@
+  * Copyright (c) 2018, Linaro Ltd.
+  */
+ #include <arpa/inet.h>
++#include <endian.h>
++#include <linux/qrtr.h>
+ #include <sys/stat.h>
+ #include <errno.h>
+ #include <fcntl.h>
+@@ -921,6 +923,29 @@ static void print_usage(void)
+ 	fprintf(stderr, " -h\tPrint this usage info\n");
+ }
+ 
++/*
++ * pa2q: the downstream (Samsung/QCOM 6.6) QRTR name service drops a
++ * NEW_SERVER whose node field is 0, which is what libqrtr's qrtr_publish()
++ * sends from an unbound socket. Announce with the socket's real node.
++ */
++static int pa2q_publish(int sock, uint32_t service, uint16_t version, uint16_t instance)
++{
++	struct sockaddr_qrtr sq;
++	socklen_t sl = sizeof(sq);
++	struct qrtr_ctrl_pkt pkt;
++
++	if (getsockname(sock, (struct sockaddr *)&sq, &sl) < 0)
++		return -1;
++	memset(&pkt, 0, sizeof(pkt));
++	pkt.cmd = htole32(QRTR_TYPE_NEW_SERVER);
++	pkt.server.service = htole32(service);
++	pkt.server.instance = htole32(instance << 8 | version);
++	pkt.server.node = htole32(sq.sq_node);
++	pkt.server.port = htole32(sq.sq_port);
++	sq.sq_port = QRTR_PORT_CTRL;
++	return sendto(sock, &pkt, sizeof(pkt), 0, (struct sockaddr *)&sq, sizeof(sq)) < 0 ? -1 : 0;
++}
++
+ int main(int argc, char **argv)
+ {
+ 	struct tftp_client *client;
+@@ -962,7 +987,7 @@ int main(int argc, char **argv)
+ 		exit(1);
+ 	}
+ 
+-	ret = qrtr_publish(fd, 4096, 1, 0);
++	ret = pa2q_publish(fd, 4096, 1, 0);
+ 	if (ret < 0) {
+ 		fprintf(stderr, "failed to publish service registry service\n");
+ 		exit(1);

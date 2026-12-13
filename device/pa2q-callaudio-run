@@ -1,0 +1,50 @@
+#!/bin/sh
+# pa2q-callaudio-run [ENV=VAL ...]: hold a cellular call's audio path open
+# through the vendor PAL (pa2q-callaudio.so) until SIGTERM/SIGINT.
+#
+# Runs in a private mount namespace (it re-executes itself under unshare):
+# tmpfs /data and /dev/socket for the chroot, a logdw listener writing the
+# vendor log to /run/pa2q-callaudio.log, and a private binderfs with
+# Android's servicemanager (pa2q-binder-shim answers the property and
+# SELinux calls the vendor libraries make). Commands written to
+# /run/pa2q-callaudio.d/ctl reach the running stream (see pa2q-callaudio.c).
+#
+# The speaker bridge's agmplay runs its own in-process AGM on the same DSP,
+# so the caller stops pa2q-speaker-bridge for the length of the call.
+set -u
+R=/opt/adroot
+L=/usr/local/lib/pa2q
+LOG=/run/pa2q-callaudio.log
+
+if [ "${PA2Q_CALLAUDIO_NS:-}" != 1 ]; then
+	PA2Q_CALLAUDIO_NS=1 exec unshare -m --propagation private "$0" "$@"
+fi
+
+mount -t tmpfs -o mode=0771 callaudio-data $R/data
+mkdir -p $R/data/vendor/audio $R/data/vendor/audio_dump
+mount -t tmpfs -o mode=0755 callaudio-sock $R/dev/socket
+# both writers append, or the vendor log overwrites the library's own lines
+: > $LOG
+MINPRIO=${MINPRIO:-4} python3 -I $L/pa2q-logdw.py $R/dev/socket/logdw >> $LOG 2>&1 &
+lp=$!
+i=0; until [ -S $R/dev/socket/logdw ] || [ $i -ge 50 ]; do sleep 0.1; i=$((i+1)); done
+mount -t binder binder $R/dev/binderfs
+# the libraries, and the live control file (pa2q-callaudio.c), in a host
+# directory bound at the chroot's /tmp/pa2q
+D=/run/pa2q-callaudio.d
+rm -rf $D
+mkdir -m 0700 $D
+cp $L/pa2q-binder-shim.so $L/pa2q-callaudio.so $D/
+mkdir -p $R/tmp/pa2q
+mount --bind $D $R/tmp/pa2q
+chroot $R /system/bin/sh -c "LD_PRELOAD=/tmp/pa2q/pa2q-binder-shim.so exec /system/bin/servicemanager" >/dev/null 2>&1 &
+sm=$!
+trap 'kill -TERM $ca 2>/dev/null' INT TERM
+chroot $R /system/bin/sh -c "export LD_LIBRARY_PATH=/vendor/lib64:/vendor/lib64/hw $*; LD_PRELOAD=/system/lib64/libbinder.so:/tmp/pa2q/pa2q-binder-shim.so:/tmp/pa2q/pa2q-callaudio.so exec /system/bin/sleep 86400" >> $LOG 2>&1 &
+ca=$!
+wait $ca
+r=$?
+# wait returns early when the trap fires; wait for the real exit
+while kill -0 $ca 2>/dev/null; do wait $ca; r=$?; done
+kill $sm $lp 2>/dev/null
+exit $r

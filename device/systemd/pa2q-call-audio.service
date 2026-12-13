@@ -1,0 +1,13 @@
+[Unit]
+Description=Cellular call audio through the vendor PAL voice stream
+ConditionPathExists=/etc/pa2q-modem-online
+After=ModemManager.service pa2q-speaker-bridge.service
+Wants=ModemManager.service
+
+[Service]
+ExecStart=/usr/local/bin/pa2q-call-audio
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "etonedemid.music",
+  "name": "Music",
+  "version": "1.0.0",
+  "author": "etonedemid",
+  "description": "Plays everything in ~/Music through mpv, with a live visualizer. Ported from the etonedemid.music bar plugin.",
+  "kinds": ["home-widget"],
+  "entryPoints": { "homeWidget": "Widget.qml" },
+  "homeWidget": {
+    "icon": "󰝚",
+    "size": [4, 2],
+    "min": [2, 1],
+    "max": [4, 6],
+    "capabilities": ["commands"],
+    "defaults": { "visualizer": true },
+    "schema": [
+      { "key": "visualizer", "type": "boolean", "label": "Visualizer", "description": "Bars that move with the music (cava), only while the widget is on screen", "defaultValue": true }
+    ]
+  }
+}

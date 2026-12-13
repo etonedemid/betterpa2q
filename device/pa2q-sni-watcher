@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""pa2q-sni-watcher: a StatusNotifierWatcher with no visible tray.
+
+omamobile's bar has no tray, so nothing owns org.kde.StatusNotifierWatcher
+and Qt/GTK apps see no system tray: Telegram quits when its window is closed
+instead of going to the tray, and -startintray shows the window anyway. This
+owns the watcher name, says a host is registered and keeps the list of items,
+so those apps keep running (and notifying) with their window closed. The
+launcher brings them back: they are single-instance and show their window
+again when started a second time.
+
+If a real tray ever starts (Quickshell's SystemTray when it finds no watcher
+becomes one itself), it finds this watcher and registers as its host.
+Run by pa2q-sni-watcher.service (systemd user unit).
+"""
+import sys
+
+import gi
+
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio, GLib  # noqa: E402
+
+NAME = "org.kde.StatusNotifierWatcher"
+PATH = "/StatusNotifierWatcher"
+XML = """<node>
+ <interface name="org.kde.StatusNotifierWatcher">
+  <method name="RegisterStatusNotifierItem"><arg name="service" type="s" direction="in"/></method>
+  <method name="RegisterStatusNotifierHost"><arg name="service" type="s" direction="in"/></method>
+  <property name="RegisteredStatusNotifierItems" type="as" access="read"/>
+  <property name="IsStatusNotifierHostRegistered" type="b" access="read"/>
+  <property name="ProtocolVersion" type="i" access="read"/>
+  <signal name="StatusNotifierItemRegistered"><arg type="s"/></signal>
+  <signal name="StatusNotifierItemUnregistered"><arg type="s"/></signal>
+  <signal name="StatusNotifierHostRegistered"/>
+  <signal name="StatusNotifierHostUnregistered"/>
+ </interface>
+</node>"""
+
+loop = GLib.MainLoop()
+items = {}  # item id ("busname" or "busname/path") -> name watch id
+status = 0
+
+
+def emit(conn, signal, item):
+    conn.emit_signal(None, PATH, NAME, signal, GLib.Variant("(s)", (item,)))
+
+
+def vanished(conn, _name, item):
+    wid = items.pop(item, None)
+    if wid is not None:
+        Gio.bus_unwatch_name(wid)
+        emit(conn, "StatusNotifierItemUnregistered", item)
+
+
+def method(conn, sender, _path, _iface, name, params, invocation):
+    (arg,) = params.unpack()
+    if name == "RegisterStatusNotifierItem":
+        # KDE items pass their bus name (object at /StatusNotifierItem),
+        # Ayatana-style ones an object path on their own connection.
+        owner = sender if arg.startswith("/") else arg
+        item = sender + arg if arg.startswith("/") else arg
+        if item not in items:
+            items[item] = Gio.bus_watch_name_on_connection(
+                conn, owner, Gio.BusNameWatcherFlags.NONE, None,
+                lambda c, n, item=item: vanished(c, n, item))
+            emit(conn, "StatusNotifierItemRegistered", item)
+    invocation.return_value(None)
+
+
+def get_property(_conn, _sender, _path, _iface, prop):
+    if prop == "RegisteredStatusNotifierItems":
+        return GLib.Variant("as", list(items))
+    if prop == "IsStatusNotifierHostRegistered":
+        return GLib.Variant("b", True)
+    if prop == "ProtocolVersion":
+        return GLib.Variant("i", 0)
+    return None
+
+
+def bus_acquired(conn, _name):
+    node = Gio.DBusNodeInfo.new_for_xml(XML)
+    conn.register_object(PATH, node.interfaces[0], method, get_property, None)
+
+
+def name_lost(conn, _name):
+    # Another watcher owns the name (or there is no bus): nothing to do.
+    global status
+    status = 0 if conn is not None else 1
+    loop.quit()
+
+
+Gio.bus_own_name(Gio.BusType.SESSION, NAME, Gio.BusNameOwnerFlags.NONE,
+                 bus_acquired, None, name_lost)
+loop.run()
+sys.exit(status)

@@ -1,0 +1,13 @@
+[Unit]
+Description=TFTP server for the modem's remote file system (pa2q)
+After=pd-mapper.service
+
+[Service]
+# Patched build (device/tqftpserv-qrtr-node.patch): this kernel's
+# QRTR name service ignores announcements with node 0. Readwrite files go to
+# /var/lib/tqftpserv, readonly ones are looked up next to modem.mdt.
+ExecStart=/usr/local/bin/tqftpserv
+StandardOutput=append:/var/log/tqftpserv.log
+StandardError=inherit
+Restart=always
+RestartSec=1

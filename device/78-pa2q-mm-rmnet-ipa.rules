@@ -1,0 +1,11 @@
+# pa2q: mobile data port for ModemManager's qcom-soc plugin.
+# The downstream IPA driver (ipanetm, rmnet_ipa3) makes rmnet_ipa0 a virtual
+# netdev with no parent device, so 77-mm-qcom-soc.rules (DRIVERS=="ipa", the
+# upstream IPA driver) never tags it and ModemManager drops the modem with
+# "Failed to find a net port". The data links ModemManager adds on it
+# (qmapmux0.N, rmnet_core) are virtual too: the same tags let them past its
+# port filter and into the modem's device, where pa2q-mm-ipa-shim.so's
+# lower_rmnet_ipa0 makes them the bearer's link port. Install: /etc/udev/rules.d/
+ACTION!="add|change|move|bind", GOTO="pa2q_mm_rmnet_end"
+SUBSYSTEM=="net", KERNEL=="rmnet_ipa0|qmapmux*", ENV{ID_MM_QCOM_SOC}="1", ENV{ID_MM_PHYSDEV_UID}="qcom-soc", ENV{ID_MM_CANDIDATE}="1"
+LABEL="pa2q_mm_rmnet_end"

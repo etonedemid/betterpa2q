@@ -1,0 +1,157 @@
+#!/usr/bin/python3
+# pa2q-call-audio: switch the S25+'s call audio on while a cellular call is
+# active, and back off when it ends.
+#
+# Watches ModemManager's calls. When one is active (or held), it stops the
+# speaker bridge (its agmplay owns the DSP session the voice graph needs) and
+# runs pa2q-callaudio-run, which opens the vendor PAL voice-call stream:
+# modem audio to the earpiece or speaker, the handset mic to the modem. When
+# no call is left it stops that and starts the bridge again.
+#
+# The output device is read from /run/pa2q-call-audio/output ("earpiece",
+# the default, or "speaker") when a call starts; writing it during a call
+# reopens the stream on the new device. A root-owned /run/pa2q-call-audio/env
+# can add test settings for the stream (e.g. PA2Q_REC=up to log the uplink
+# level).
+import os, re, signal, subprocess, sys
+import gi
+gi.require_version("ModemManager", "1.0")
+from gi.repository import Gio, GLib, ModemManager as MM
+
+RUN = "/run/pa2q-call-audio"
+OUT = RUN + "/output"
+EXTRA = RUN + "/env"
+DEVICES = {"earpiece": "2", "speaker": "3"}
+LIVE = {MM.CallState.ACTIVE, MM.CallState.HELD}
+
+proc = None
+proc_dev = None
+failed_at = 0.0
+
+
+def log(*a):
+    print(*a, file=sys.stderr, flush=True)
+
+
+def wanted_output():
+    try:
+        with open(OUT) as f:
+            v = f.read().strip()
+    except OSError:
+        v = ""
+    return v if v in DEVICES else "earpiece"
+
+
+def bridge(action):
+    subprocess.run(["systemctl", action, "pa2q-speaker-bridge"], check=False)
+
+
+def extra_env():
+    # Optional test settings for the call stream (PA2Q_REC=up and so on),
+    # one VAR=value per word, from a root-owned file only: the runner puts
+    # them in a root shell command line.
+    try:
+        st = os.stat(EXTRA)
+        if st.st_uid != 0 or st.st_mode & 0o022:
+            return []
+        with open(EXTRA) as f:
+            words = f.read().split()
+    except OSError:
+        return []
+    return [w for w in words if re.fullmatch(r"PA2Q_[A-Z_]+=[A-Za-z0-9_.]+", w)]
+
+
+def start(dev):
+    global proc, proc_dev
+    bridge("stop")
+    log("call active: audio on", dev)
+    proc = subprocess.Popen(["/usr/local/bin/pa2q-callaudio-run",
+                             "PA2Q_RX=" + DEVICES[dev]] + extra_env())
+    proc_dev = dev
+
+
+def stop(restart_bridge=True):
+    global proc, proc_dev
+    if proc:
+        proc.send_signal(signal.SIGTERM)
+        try:
+            proc.wait(10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        log("audio off")
+    proc = None
+    proc_dev = None
+    if restart_bridge:
+        bridge("start")
+
+
+def live_calls(mgr):
+    n = 0
+    for obj in mgr.get_objects():
+        voice = obj.get_modem_voice()
+        if not voice:
+            continue
+        try:
+            calls = voice.list_calls_sync(None)
+        except GLib.Error:
+            continue
+        n += sum(1 for c in calls if c.get_state() in LIVE)
+    return n
+
+
+def check(mgr):
+    global proc, failed_at
+    if proc and proc.poll() is not None:
+        log("pa2q-callaudio-run exited", proc.returncode)
+        proc = None
+        failed_at = GLib.get_monotonic_time() / 1e6
+    live = live_calls(mgr)
+    if live and not proc and GLib.get_monotonic_time() / 1e6 - failed_at > 5:
+        start(wanted_output())
+    elif live and proc and wanted_output() != proc_dev:
+        stop(restart_bridge=False)
+        start(wanted_output())
+    elif not live and (proc or proc_dev):
+        stop()
+    return True
+
+
+def main():
+    os.makedirs(RUN, exist_ok=True)
+    os.chmod(RUN, 0o755)
+    if not os.path.exists(OUT):
+        with open(OUT, "w") as f:
+            f.write("earpiece\n")
+        os.chmod(OUT, 0o666)
+    conn = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+    mgr = MM.Manager.new_sync(conn, Gio.DBusObjectManagerClientFlags.DO_NOT_AUTO_START, None)
+    hooked = set()
+
+    def hook():
+        for obj in mgr.get_objects():
+            voice = obj.get_modem_voice()
+            if voice and obj.get_object_path() not in hooked:
+                hooked.add(obj.get_object_path())
+                voice.connect("call-added", lambda *a: GLib.timeout_add(200, lambda: check(mgr) and False))
+                voice.connect("call-deleted", lambda *a: GLib.timeout_add(200, lambda: check(mgr) and False))
+        return True
+
+    mgr.connect("object-added", lambda *a: hook())
+    hook()
+    # Call state changes aren't signalled on the voice object; poll at 0.5 s
+    # (one D-Bus call) so audio comes on right as a call is answered.
+    GLib.timeout_add(500, lambda: check(mgr))
+    loop = GLib.MainLoop()
+
+    def quit(*a):
+        stop()
+        loop.quit()
+
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, quit)
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, quit)
+    loop.run()
+
+
+if __name__ == "__main__":
+    main()

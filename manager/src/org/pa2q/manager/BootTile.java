@@ -4,7 +4,7 @@ import android.app.PendingIntent;
 import android.content.Intent;
 import android.service.quicksettings.TileService;
 
-/** Quick settings tile: opens the app on its "Boot postmarketOS?" question. */
+/** Quick settings tile: opens the app on its "Boot Arch?" question. */
 public class BootTile extends TileService {
     @Override
     public void onClick() {

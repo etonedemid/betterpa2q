@@ -1,0 +1,18 @@
+[Unit]
+# The vendor ssgtzd: QWES/sec_channel and the modem's MinkModemOpener. Part of
+# the TrustZone licence chain (pa2q-timed, pa2q-qseecomd, pa2q-ssgtzd,
+# pa2q-qwesd, pa2q-qms; see vendor-up.sh). Opt-in together with the modem's RF
+# configs: touch /etc/pa2q-modem-online.
+Description=Vendor ssgtzd: QWES and modem TZ services (pa2q)
+ConditionPathExists=/etc/pa2q-modem-online
+After=pa2q-audio.service pa2q-qseecomd.service
+Wants=pa2q-qseecomd.service
+
+[Service]
+PrivateMounts=yes
+ExecStart=/usr/local/bin/vendor-up.sh ssgtzd
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

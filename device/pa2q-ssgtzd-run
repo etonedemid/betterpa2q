@@ -1,0 +1,35 @@
+#!/usr/bin/env python3
+# Start the vendor ssgtzd in /opt/adroot the way Android's init would
+# (`vendor-up.sh ssgtzd`, installed as /usr/local/lib/pa2q/pa2q-ssgtzd-run):
+# init creates its sockets (ssgtzd.rc: "socket ssgtzd stream 0660",
+# "socket ssgtzd_opener stream 0660"; qwesd inside it also asks for
+# "qwes_ipc") and passes the listening fds as ANDROID_SOCKET_<name>. The
+# chroot's /dev is the host's, so the sockets are /dev/socket/<name> for both.
+# PA2Q_SSGTZD_PRELOAD sets LD_PRELOAD (default: the system libbinder).
+import os
+import socket
+import sys
+
+R = "/opt/adroot"
+os.makedirs("/dev/socket", exist_ok=True)
+env = dict(os.environ)
+for name in ("ssgtzd", "ssgtzd_opener", "qwes_ipc"):
+    path = "/dev/socket/" + name
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.bind(path)
+    # qms drops itself (minijail) to uid/gid 1001, Android's "radio",
+    # unused on Arch: let that group connect, nobody else.
+    os.chown(path, 0, 1001)
+    os.chmod(path, 0o660)
+    s.listen(16)
+    fd = s.detach()
+    os.set_inheritable(fd, True)
+    env["ANDROID_SOCKET_" + name] = str(fd)
+
+env["LD_LIBRARY_PATH"] = "/vendor/lib64"
+env["LD_PRELOAD"] = os.environ.get("PA2Q_SSGTZD_PRELOAD", "/system/lib64/libbinder.so")
+os.execvpe("chroot", ["chroot", R, "/vendor/bin/ssgtzd"] + sys.argv[1:], env)

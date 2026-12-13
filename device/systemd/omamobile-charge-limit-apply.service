@@ -1,0 +1,14 @@
+# pa2q: apply the Settings app's saved charge limit (/etc/omamobile/charge-limit) at boot. omamobile's device
+# packages start this from udev when the charger appears; on pa2q the battery supply exists before
+# multi-user.target, so a plain boot-time start is enough. Without a saved value it does nothing.
+[Unit]
+Description=Apply the saved charge limit
+ConditionPathExists=/etc/omamobile/charge-limit
+After=systemd-udev-settle.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/omamobile-settings/charge-limit
+
+[Install]
+WantedBy=multi-user.target

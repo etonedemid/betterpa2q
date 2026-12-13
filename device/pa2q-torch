@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+# pa2q: the torch.
+#
+#   pa2q-torch toggle|on|off|status
+#
+# A double press of power runs "pa2q-torch toggle" (pa2q-omamobile-keys, the
+# omamobile-keys wrapper, as the desktop user: 79-pa2q-torch.rules lets group
+# video write these LEDs).
+#
+# The torch is PM8550 flash channels 2 and 3 (what Android's torch tile
+# lights through Samsung's /sys/class/camera/flash/rear_flash, which does
+# nothing here: its camera flash controller isn't set up, "g_flash_ctrl handle
+# is NULL"). So the LED class directly: led:torch_2/3 to Samsung's 250 of
+# 500 mA, then Qualcomm's flash driver lights them when a switch LED is set,
+# led:switch_2 (channel mask 0xf). The driver runs the four channels as one
+# symmetric group and spreads the total asked for over all of them in the
+# switch's mask (2 x 250 = 500 mA, as Samsung's: 125 mA each, torch_0/1
+# included; their 125 stays behind after off, dark with the switch off).
+# Off is the reverse. The switch's brightness is the state.
+import sys
+
+LEDS = "/sys/class/leds/led:%s/brightness"
+CHANNELS = ("torch_2", "torch_3")
+SWITCH = "switch_2"
+CURRENT = "250"  # mA, Samsung's torch level
+
+
+def write(led, value):
+    with open(LEDS % led, "w") as f:
+        f.write(value)
+
+
+def is_on():
+    with open(LEDS % SWITCH) as f:
+        return f.read().strip() != "0"
+
+
+def set_torch(on):
+    if on:
+        for led in CHANNELS:
+            write(led, CURRENT)
+        write(SWITCH, "1")
+    else:
+        write(SWITCH, "0")
+        for led in CHANNELS:
+            write(led, "0")
+
+
+def main():
+    arg = sys.argv[1] if len(sys.argv) > 1 else ""
+    if arg == "toggle":
+        set_torch(not is_on())
+    elif arg in ("on", "off"):
+        set_torch(arg == "on")
+    elif arg == "status":
+        print("on" if is_on() else "off")
+    else:
+        sys.exit("usage: pa2q-torch toggle|on|off|status")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,17 @@
+[Unit]
+# Started by `vendor-up.sh modem`, which prepares /var/lib/rmtfs (copies of
+# the EFS partitions, never the partitions themselves) and the uio links first.
+# rmtfs used to run in the background of vendor-up.sh, inside
+# pa2q-wifi.service, and systemd killed it with that service's cgroup at the
+# end of boot (~32 s). The modem then had no EFS server for the rest of the
+# uptime: a modem (re)started after that stalled ("DOG detects stalled
+# initialization") and never wrote its EFS back.
+Description=Remote EFS server for the modem (pa2q)
+After=pd-mapper.service
+
+[Service]
+ExecStart=/usr/local/bin/rmtfs -o /var/lib/rmtfs -v
+StandardOutput=append:/var/log/rmtfs.log
+StandardError=inherit
+Restart=always
+RestartSec=1

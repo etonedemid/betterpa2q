@@ -1,0 +1,20 @@
+#!/bin/sh
+# pa2q-mobile-data up|down: NetworkManager's GSM connections (Tuenti), for
+# omamobile-sit-data.service. They autoconnect at boot; "down" deactivates
+# them, which also stops NetworkManager autoconnecting them until the next
+# "up" (or reboot). Without a registered modem "up" fails quietly and
+# autoconnect brings data up once the modem is ready.
+case $1 in
+up) verb=up ;;
+down) verb=down ;;
+*) echo "usage: pa2q-mobile-data up|down" >&2; exit 2 ;;
+esac
+nmcli -g NAME,TYPE connection show | while IFS=: read -r name type; do
+	[ "$type" = gsm ] || continue
+	if [ $verb = up ]; then
+		nmcli --wait 0 connection up "$name" >/dev/null 2>&1
+	else
+		nmcli connection down "$name" >/dev/null 2>&1
+	fi
+done
+exit 0

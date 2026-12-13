@@ -1,0 +1,17 @@
+[Unit]
+# The vendor time_daemon (@time_genoff), which TrustZone's time listener asks.
+# Part of the TrustZone licence chain (pa2q-timed, pa2q-qseecomd, pa2q-ssgtzd,
+# pa2q-qwesd, pa2q-qms; see vendor-up.sh). Opt-in together with the modem's RF
+# configs: touch /etc/pa2q-modem-online.
+Description=Vendor time_daemon: time for TrustZone (pa2q)
+ConditionPathExists=/etc/pa2q-modem-online
+After=pa2q-audio.service
+
+[Service]
+PrivateMounts=yes
+ExecStart=/usr/local/bin/vendor-up.sh time_daemon
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

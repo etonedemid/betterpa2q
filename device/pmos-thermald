@@ -1,0 +1,82 @@
+#!/bin/sh
+# Minimal thermal governor for pa2q under postmarketOS.
+#
+# Why this is needed: the kernel's own thermal zones are all on step_wise, but
+# their trip points sit at 105/118/135 C - silicon protection, not comfort. On
+# Android the real throttling is done in userspace by thermal-engine, which we
+# do not have, so without this nothing intervenes until the SoC is at 105 C.
+# (This device reached 104 C earlier in bring-up.)
+#
+# Strategy: watch the hottest zone and cap both clusters' frequency.
+# Cooling is deliberately slower than heating (hysteresis) so a sustained load
+# settles at a frequency instead of oscillating.
+#
+# The cap goes through msm_performance's cpu_max_freq, a frequency QoS request
+# of its own, not scaling_max_freq: that one belongs to the power profiles
+# (power-profiles-daemon caps it in power-saver), and the kernel applies the
+# lower of the two. "No limit" there is 2147483647; 0 caps at the minimum.
+POLLS=3
+HOT_WARN=70000     # start trimming
+HOT_HIGH=80000     # trim hard
+HOT_CRIT=87000     # floor it
+COOL=62000         # below this, release the cap
+
+klog() { echo "<3>thermald: $*" > /dev/kmsg 2>/dev/null; }
+
+# freq_at <policy> <index-from-top>  - Nth highest available frequency
+freq_at() {
+	sed 's/ /\n/g' "$1/scaling_available_frequencies" 2>/dev/null |
+		grep -E '^[0-9]+$' | sort -rn | sed -n "$(( $2 + 1 ))p"
+}
+
+QOS=/sys/kernel/msm_performance/parameters/cpu_max_freq
+NOLIMIT=2147483647
+
+# cap <policy dir> <freq>: the thermal cap for one cluster
+cap() {
+	if [ -w "$QOS" ]; then
+		set -- "$2" $(cat "$1/related_cpus")
+		echo "$2:$1" > "$QOS" 2>/dev/null
+	else
+		echo "$2" > "$1/scaling_max_freq" 2>/dev/null
+	fi
+}
+
+for p in /sys/devices/system/cpu/cpufreq/policy*; do
+	[ -e "$p/scaling_max_freq" ] || continue
+	cap "$p" "$NOLIMIT"
+done
+
+level=0        # 0=unrestricted 1=warn 2=high 3=crit
+while true; do
+	t=$(cat /sys/class/thermal/thermal_zone*/temp 2>/dev/null | sort -n | tail -1)
+	[ -n "$t" ] || { sleep $POLLS; continue; }
+
+	new=$level
+	if   [ "$t" -ge "$HOT_CRIT" ]; then new=3
+	elif [ "$t" -ge "$HOT_HIGH" ]; then [ $level -lt 2 ] && new=2
+	elif [ "$t" -ge "$HOT_WARN" ]; then [ $level -lt 1 ] && new=1
+	elif [ "$t" -lt "$COOL"     ]; then new=$(( level > 0 ? level - 1 : 0 ))
+	fi
+
+	if [ "$new" != "$level" ]; then
+		level=$new
+		for p in /sys/devices/system/cpu/cpufreq/policy*; do
+			[ -e "$p/scaling_max_freq" ] || continue
+			case $level in
+			0) f=$NOLIMIT ;;
+			1) f=$(freq_at "$p" 3) ;;
+			2) f=$(freq_at "$p" 6) ;;
+			3) f=$(freq_at "$p" 10) ;;
+			esac
+			# Never drop below the policy minimum, and never write an empty
+			# value - a short frequency table would otherwise wedge the cap.
+			min=$(cat "$p/cpuinfo_min_freq" 2>/dev/null || echo 0)
+			[ -n "$f" ] || f=$min
+			[ "$f" -lt "$min" ] 2>/dev/null && f=$min
+			cap "$p" "$f"
+		done
+		klog "level=$level temp=$((t/1000))C caps: $(for p in /sys/devices/system/cpu/cpufreq/policy*; do printf '%s ' "$(cat $p/scaling_max_freq)"; done)"
+	fi
+	sleep $POLLS
+done

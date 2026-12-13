@@ -1,0 +1,10 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = omamobile-shell
+
+[Action]
+Description = pa2q: home swipe goes home on release, recents on pause
+When = PostTransaction
+Exec = /usr/local/lib/pa2q/omamobile-swipe-patch

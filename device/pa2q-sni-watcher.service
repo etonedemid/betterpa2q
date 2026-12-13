@@ -1,0 +1,13 @@
+[Unit]
+Description=StatusNotifierWatcher with no visible tray (pa2q: apps close to tray)
+PartOf=graphical-session.target
+After=graphical-session-pre.target
+
+[Service]
+Type=dbus
+BusName=org.kde.StatusNotifierWatcher
+ExecStart=/usr/local/bin/pa2q-sni-watcher
+Restart=on-failure
+
+[Install]
+WantedBy=graphical-session-pre.target

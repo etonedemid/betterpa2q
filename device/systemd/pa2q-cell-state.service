@@ -1,0 +1,22 @@
+[Unit]
+Description=Publish the modem's state for omamobile's shell (pa2q)
+# /run/omamobile-sit/state.json from ModemManager, the file omamobile-sitd
+# writes on the Pixel: the quick-settings data tile and the bar's cellular
+# card read it (see device/pa2q-cell-state).
+ConditionPathExists=/etc/pa2q-modem-online
+After=ModemManager.service
+
+[Service]
+ExecStart=/usr/local/bin/pa2q-cell-state
+Restart=on-failure
+RestartSec=10
+DynamicUser=yes
+RuntimeDirectory=omamobile-sit
+RuntimeDirectoryMode=0755
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+
+[Install]
+WantedBy=multi-user.target
